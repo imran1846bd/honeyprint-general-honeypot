@@ -1,0 +1,26 @@
+[Unit]
+Description=Finalize and archive completed UTC Klipper evidence
+RequiresMountsFor=/data/honeyprint
+BindsTo=data-honeyprint.mount
+
+[Service]
+Type=oneshot
+User=hp-capture
+Group=hp-evidence
+WorkingDirectory=/opt/honeyprint-klipper/current
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TZ=UTC
+ExecStart=/opt/honeyprint-klipper/current/.venv/bin/python -m deployment.aws.klipper.evidence
+TimeoutStartSec=6h
+Nice=12
+IOSchedulingClass=idle
+CPUWeight=25
+MemoryHigh=700M
+MemoryMax=1200M
+UMask=0027
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ReadWritePaths=/data/honeyprint/klipper/state /data/honeyprint/klipper/analysis /data/honeyprint/klipper/pcap /data/honeyprint/klipper/archives /data/honeyprint/klipper/upload_state
+ProtectHome=yes
+PrivateTmp=yes
