@@ -36,7 +36,6 @@ POST_ROUTES={
 
 LOOPBACK_NAMES=('127.0.0.1','localhost','[::1]')
 CAPTURE_TAG = b'<script src="/honeyprint-interactions.js"></script>'
-CAPTURE_REVISION = sha256(CAPTURE_TAG + SCRIPT).hexdigest()[:16].encode()
 
 
 def instrument_frontend(content, *, page=False, service_worker=False):
@@ -45,10 +44,14 @@ def instrument_frontend(content, *, page=False, service_worker=False):
         result, injected = re.subn(br'</head\s*>', lambda match: CAPTURE_TAG + match[0], content, count=1, flags=re.I)
         return result if injected else CAPTURE_TAG + content
     if service_worker:
-        # The upstream worker precaches /index.html. Refresh existing caches
-        # when the bridge starts serving instrumented HTML or changes the script.
-        return re.sub(br'(url:"index\.html",revision:")([a-f0-9]+)(")',
-                      lambda match: match[1] + match[2] + CAPTURE_REVISION + match[3], content, count=1)
+        # Prevent Mainsail's offline cache from serving its old page after this
+        # port is reused for OctoPrint or a custom platform.
+        return (b'self.addEventListener("install",()=>self.skipWaiting());'
+                b'self.addEventListener("activate",event=>event.waitUntil((async()=>{'
+                b'await self.registration.unregister();'
+                b'const keys=await caches.keys();'
+                b'await Promise.all(keys.map(key=>caches.delete(key)));'
+                b'await self.clients.claim();})()));')
     return content
 
 
