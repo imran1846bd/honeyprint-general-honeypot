@@ -1,0 +1,27 @@
+{
+  "deployment_id": "",
+  "capture": {
+    "interface": "auto",
+    "mode": "service_ports",
+    "snaplen": 0,
+    "buffer_kib": 4096,
+    "monitored_ports": [8080, 22, 1883, 8883],
+    "excluded_ports": [8090, 2222],
+    "excluded_cidrs": []
+  },
+  "storage": {
+    "warning_percent": 70,
+    "elevated_warning_percent": 85,
+    "critical_percent": 95,
+    "retention_days": 0
+  },
+  "decoys": {"ssh": false, "mqtt": false},
+  "s3": {
+    "bucket": "",
+    "region": "us-east-1",
+    "prefix": "honeyprint",
+    "encryption": "AES256",
+    "kms_key_id": "",
+    "retry_seconds": 300
+  }
+}
