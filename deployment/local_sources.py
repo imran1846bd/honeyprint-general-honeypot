@@ -17,7 +17,7 @@ CACHE = ROOT / '.honeyprint/local-sources'
 IGNORED = {'.git', '.venv', 'venv', '.push-work', '__pycache__', '.pytest_cache', 'build', 'dist', 'out', '.tox'}
 
 
-def snapshot(source, platform):
+def snapshot(source, platform, *, cache=None):
     source = Path(source).expanduser().resolve(strict=True)
     required = {'octoprint': ['pyproject.toml', 'setup.py', 'src/octoprint/__init__.py'],
                 'klipper': ['Makefile', 'klippy/klippy.py', 'scripts/klippy-requirements.txt']}[platform]
@@ -42,7 +42,8 @@ def snapshot(source, platform):
             digest.update(str(relative).encode() + b'\0' + str(len(data)).encode() + b'\0')
             digest.update(b'x' if executable else b'-'); digest.update(data)
             files.append((relative, data, executable))
-    revision = digest.hexdigest(); destination = CACHE / platform / revision / 'source'
+    revision = digest.hexdigest()
+    destination = (CACHE if cache is None else cache) / platform / revision / 'source'
     if not destination.exists():
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
@@ -91,45 +92,48 @@ def prepare_sources(platforms, octoprint_source, klipper_source, python=None):
             os.environ['_HONEYPRINT_OCTOPRINT_SOURCE_SHA256'] = digest
             os.environ['_HONEYPRINT_OCTOPRINT_SOURCE_DIR'] = str(source)
         if klipper_source:
-            source, digest = snapshot(klipper_source, 'klipper')
-            # Archive downloads lack Git metadata; an owned deterministic commit
-            # makes the compiled MCU revision verifiable without inventing an upstream SHA.
-            git_env = dict(os.environ, GIT_AUTHOR_NAME='HoneyPrint', GIT_AUTHOR_EMAIL='local@honeyprint.invalid',
-                           GIT_COMMITTER_NAME='HoneyPrint', GIT_COMMITTER_EMAIL='local@honeyprint.invalid',
-                           GIT_AUTHOR_DATE='2000-01-01T00:00:00Z', GIT_COMMITTER_DATE='2000-01-01T00:00:00Z')
-            if not (source / '.git').exists():
+            # Klipper runs from its image. The source snapshot and build context
+            # are only needed while resolving or building that image.
+            with tempfile.TemporaryDirectory(prefix='.klipper-', dir=CACHE) as temporary:
+                scratch = Path(temporary)
+                source, digest = snapshot(klipper_source, 'klipper', cache=scratch)
+                # Archive downloads lack Git metadata; an owned deterministic
+                # commit makes the compiled MCU revision verifiable.
+                git_env = dict(os.environ, GIT_AUTHOR_NAME='HoneyPrint', GIT_AUTHOR_EMAIL='local@honeyprint.invalid',
+                               GIT_COMMITTER_NAME='HoneyPrint', GIT_COMMITTER_EMAIL='local@honeyprint.invalid',
+                               GIT_AUTHOR_DATE='2000-01-01T00:00:00Z', GIT_COMMITTER_DATE='2000-01-01T00:00:00Z')
                 for args in [('init',), ('add', '--force', '.'), ('commit', '-m', 'Local source snapshot ' + digest)]:
                     subprocess.run(['git', '-c', 'core.autocrlf=false', *args], cwd=source, env=git_env,
                                    check=True, capture_output=True)
-            revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip()
-            from deployment.klipper_environment import PINS, KlipperEnvironment, recipe_sha256
-            PINS['klipper'] = revision
-            os.environ['_HONEYPRINT_KLIPPER_REV'] = revision
-            os.environ['_HONEYPRINT_KLIPPER_SOURCE_SHA256'] = digest
-            image = 'honeyprint-klipper-local:' + digest[:24]
-            os.environ['_HONEYPRINT_KLIPPER_IMAGE'] = image
-            try:
-                KlipperEnvironment.prepare()
-            except AdapterError:
-                print('Building local Klipper source ' + digest[:12], flush=True)
-                context = source.parent / 'docker'
-                shutil.copytree(ROOT / 'deployment/docker/klipper', context, dirs_exist_ok=True)
-                target = context / 'source'
-                if target.exists(): shutil.rmtree(target)
-                shutil.copytree(source, target)
-                dockerfile = (context / 'Dockerfile').read_text().splitlines()
-                result = []
-                for line in dockerfile:
-                    if line.startswith('RUN git init /opt/klipper'):
-                        build_firmware = line.split(" && printf ", 1)[1]
-                        result += ['COPY source /opt/klipper',
-                                   'RUN cd /opt/klipper && printf ' + build_firmware]
-                    else: result.append(line)
-                result.append('LABEL org.honeyprint.klipper.source.sha256=' + digest)
-                (context / 'Dockerfile').write_text('\n'.join(result) + '\n')
-                state = ROOT / '.honeyprint/buildx'; state.mkdir(parents=True, exist_ok=True)
-                subprocess.run(['docker', 'build', '--build-arg', 'KLIPPER_REV=' + revision,
-                                '--build-arg', 'HONEYPRINT_RECIPE_SHA256=' + recipe_sha256(), '-t', image,
-                                str(context)], env=dict(os.environ, BUILDX_CONFIG=str(state)), check=True)
-                KlipperEnvironment.prepare()
+                revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip()
+                from deployment.klipper_environment import PINS, KlipperEnvironment, recipe_sha256
+                PINS['klipper'] = revision
+                os.environ['_HONEYPRINT_KLIPPER_REV'] = revision
+                os.environ['_HONEYPRINT_KLIPPER_SOURCE_SHA256'] = digest
+                image = 'honeyprint-klipper-local:' + digest[:24]
+                os.environ['_HONEYPRINT_KLIPPER_IMAGE'] = image
+                try:
+                    KlipperEnvironment.prepare()
+                except AdapterError:
+                    print('Building local Klipper source ' + digest[:12], flush=True)
+                    context = scratch / 'docker'
+                    shutil.copytree(ROOT / 'deployment/docker/klipper', context)
+                    shutil.copytree(source, context / 'source')
+                    dockerfile = (context / 'Dockerfile').read_text().splitlines()
+                    result = []
+                    for line in dockerfile:
+                        if line.startswith('RUN git init /opt/klipper'):
+                            build_firmware = line.split(" && printf ", 1)[1]
+                            result += ['COPY source /opt/klipper',
+                                       'RUN cd /opt/klipper && printf ' + build_firmware]
+                        else:
+                            result.append(line)
+                    result.append('LABEL org.honeyprint.klipper.source.sha256=' + digest)
+                    (context / 'Dockerfile').write_text('\n'.join(result) + '\n')
+                    state = ROOT / '.honeyprint/buildx'
+                    state.mkdir(parents=True, exist_ok=True)
+                    subprocess.run(['docker', 'build', '--build-arg', 'KLIPPER_REV=' + revision,
+                                    '--build-arg', 'HONEYPRINT_RECIPE_SHA256=' + recipe_sha256(), '-t', image,
+                                    str(context)], env=dict(os.environ, BUILDX_CONFIG=str(state)), check=True)
+                    KlipperEnvironment.prepare()
         return python
