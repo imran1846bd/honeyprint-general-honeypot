@@ -48,6 +48,7 @@ def setup_api_routes(app: web.Application) -> None:
     app.router.add_get("/api/version", api_version)
     app.router.add_post("/api/login", login)
     app.router.add_get("/api/login", login_get)
+    app.router.add_post("/api/logout", logout)
 
     # Authenticated endpoints
     app.router.add_get("/api/connection", api_connection)
@@ -116,6 +117,10 @@ async def login(request: web.Request) -> web.Response:
     if auth:
         return await auth.login_handler(request)
     return web.json_response({"error": "Auth not configured"}, status=500)
+
+
+async def logout(request: web.Request) -> web.Response:
+    return await request.app['auth'].logout_handler(request)
 
 
 async def login_get(request: web.Request) -> web.Response:
