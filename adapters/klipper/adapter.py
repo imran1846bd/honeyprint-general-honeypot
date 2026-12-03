@@ -27,6 +27,7 @@ from core.gcode_files import safe_label
 # G-code) stays online; the operator runs FIRMWARE_RESTART. HoneyPrint does the same
 # instead of stopping the honeypot, unless it keeps happening.
 RECOVERY_GRACE_SECONDS = 90
+OBSERVATION_GRACE_SECONDS = 15
 RESTART_WINDOW_SECONDS = 600
 RESTART_LIMIT = 30  # keep the honeypot online through repeated print-time shutdowns
 
@@ -70,6 +71,8 @@ class KlipperAdapter(PlatformAdapter):
         self.resume = None
         self.last_resume = None
         self.last_resume_at = 0.
+        self.last_native_state = None
+        self.observation_interrupted_at = None
 
     def capabilities(self):
         return {'deployment': ['managed'], 'simulators': ['avr_sim'],
@@ -97,6 +100,8 @@ class KlipperAdapter(PlatformAdapter):
         self.stopped.clear()
         self.observer_error = False
         self.was_ready = False
+        self.last_native_state = None
+        self.observation_interrupted_at = None
 
     def launch_or_attach(self, plan):
         if self.environment is None:
@@ -200,10 +205,14 @@ class KlipperAdapter(PlatformAdapter):
                 if (self.recovering_since is not None
                         and time.monotonic() - self.recovering_since < RECOVERY_GRACE_SECONDS):
                     return {'ready': True, 'recovering': True, 'klippy_state': state}
-                return self._unhealthy('Moonraker lost its ready Klipper connection')
+                return self._observation_issue('Moonraker lost its ready Klipper connection')
             if server['failed_components'] or server['warnings']:
                 return self._unhealthy('Moonraker reported a component failure or warning')
-            state = instance.request('/printer/objects/query?toolhead&extruder&heater_bed&mcu')['status']
+            sample = self.last_native_state
+            if sample and self.recovering_since is None and time.monotonic() - sample[0] < 2:
+                state = sample[1]
+            else:
+                state = instance.request('/printer/objects/query?toolhead&extruder&heater_bed&mcu')['status']
             mcu = state['mcu']
             temperature = state['extruder']['temperature']
             if not (revision_matches(mcu['mcu_version'], PINS['klipper'])
@@ -226,10 +235,24 @@ class KlipperAdapter(PlatformAdapter):
             if (self.recovering_since is not None
                     and time.monotonic() - self.recovering_since < RECOVERY_GRACE_SECONDS):
                 return {'ready': True, 'recovering': True}
-            return self._unhealthy('native MCU observation unavailable')
+            return self._observation_issue('native MCU observation unavailable')
+        if self.observation_interrupted_at is not None:
+            self.observation_interrupted_at = None
+            self._record_state('observation_restored', {'klippy_state': 'ready'})
         self.was_ready = True
         return {'ready': True, 'mcu': 'atmega644p', 'mcu_version': mcu['mcu_version'],
                 'temperature': temperature, 'simulation': True, 'virtual_homing': True}
+
+    def _observation_issue(self, reason):
+        now = time.monotonic()
+        if not self.was_ready:
+            return self._unhealthy(reason)
+        if self.observation_interrupted_at is None:
+            self.observation_interrupted_at = now
+            self._record_state('observation_interrupted', {'reason': reason})
+        if now - self.observation_interrupted_at >= OBSERVATION_GRACE_SECONDS:
+            return self._unhealthy(reason)
+        return {'ready': True, 'degraded': True, 'reason': reason}
 
     def _record_state(self, action, metadata):
         if self.sink:
@@ -253,7 +276,9 @@ class KlipperAdapter(PlatformAdapter):
             reason = json.loads(body)['result'].get('state_message', '')
         except Exception:
             pass
-        self._record_state('shutdown', {'klippy_state': state, 'reason': safe_label(str(reason), 240)})
+        reason = ' '.join(str(reason).split())
+        self._record_state('shutdown', {'klippy_state': state, 'reason': safe_label(reason, 240)})
+        self.last_native_state = None
         self.resume = self._print_to_resume(instance, str(reason))
         if (self.resume is None and self.last_resume and now - self.last_resume_at < 180
                 and not deliberate_stop(str(reason)) and self._job_state(instance) in ('standby', 'printing', 'paused', 'error')):
@@ -272,7 +297,9 @@ class KlipperAdapter(PlatformAdapter):
             return self._unhealthy('Klipper shut down and the automatic firmware restart failed')
         self.restarts.append(now)
         self.recovering_since = now
-        self._record_state('firmware_restart', {'reason': 'automatic recovery', 'restarts_in_window': len(self.restarts)})
+        self._record_state('firmware_restart', {'reason': 'automatic recovery',
+                                                'shutdown_reason': safe_label(reason, 240),
+                                                'restarts_in_window': len(self.restarts)})
         return {'ready': True, 'recovering': True, 'klippy_state': state}
 
     def _print_to_resume(self, instance, reason):
@@ -346,6 +373,7 @@ class KlipperAdapter(PlatformAdapter):
             while not self.stopped.is_set():
                 try:
                     state = instance.request('/printer/objects/query?toolhead&extruder&heater_bed&mcu&print_stats&virtual_sdcard')['status']
+                    self.last_native_state = (time.monotonic(), state)
                     metadata = {'position': state['toolhead']['position'],
                                 'temperature': state['extruder']['temperature'],
                                 'target': state['extruder']['target'],
