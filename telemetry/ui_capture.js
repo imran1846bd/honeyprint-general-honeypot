@@ -8,9 +8,16 @@
   if (window.__honeyprintUiCapture) return;
   window.__honeyprintUiCapture = true;
 
+  const nativeEndpoint = document.currentScript?.dataset.honeyprintEndpoint;
+  const pageHint = document.currentScript?.dataset.honeyprintPage;
+  const PAGE_STORAGE_KEY = 'honeyprint:last-page';
   const LIMIT = 120;
   const clean = value => String(value == null ? '' : value).replace(/[\x00-\x1f\x7f\s]+/g, ' ').trim().slice(0, LIMIT);
-  const where = () => ((location.pathname || '/') + (location.hash || '')).slice(0, 160);
+  const routeHash = () => {
+    const fragment = location.hash.split('?')[0];
+    return /^(?:#\/[\w%/.-]*|#[\w-]+)$/.test(fragment) ? fragment : '';
+  };
+  const where = () => (((pageHint || location.pathname).replace(/\/+$/, '') || '/') + routeHash()).slice(0, 160);
   // Elements a person actually means to press; a click elsewhere is recorded on the area around it.
   const INTERACTIVE = 'button, a, input, select, textarea, label, summary, option, [onclick], ' +
     '[role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], [role="checkbox"], ' +
@@ -44,9 +51,11 @@
       (vuetify && vuetify.querySelector('.v-label') && vuetify.querySelector('.v-label').textContent);
     const id = /^(input|v-[a-z-]+)-?\d+$/.test(element.id || '') ? '' : element.id;  // skip generated IDs
     const named = clean(element.getAttribute('data-test') || element.getAttribute('data-testid') ||
+      element.getAttribute('data-test-id') ||
       element.getAttribute('aria-label') || element.getAttribute('title') || fieldLabel ||
       element.getAttribute('placeholder') || element.getAttribute('name') || id);
     if (named) return named;
+    if (element.tagName === 'FORM') return clean(element.closest('[data-test-id]')?.getAttribute('data-test-id')) || 'form';
     // Unlabelled field: use its descriptive class, e.g. Mainsail's "gcode-command-field".
     const hint = vuetify && [...vuetify.classList].find(name => !/^(v-|theme--|d-|m[trblxy]?-|p[trblxy]?-)/.test(name));
     if (hint && /^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName)) return clean(hint);
@@ -65,15 +74,26 @@
     return clean(base + (where ? ' (' + where + ')' : ''));
   }
 
-  function send(data) {
-    if (window.OctoPrint && typeof OctoPrint.simpleApiCommand === 'function') {
-      const request = OctoPrint.simpleApiCommand('honeyprint_audit', 'ui_interaction', data);
+  function send(data, attempt = 0) {
+    const octoprint = window.OctoPrint;
+    if (!nativeEndpoint && typeof octoprint?.simpleApiCommand === 'function') {
+      const request = octoprint.simpleApiCommand('honeyprint_audit', 'ui_interaction', data);
       if (request && typeof request.fail === 'function') request.fail(() => {});
       return;
     }
-    fetch('/honeyprint/interactions', {
+    const headers = {'Content-Type': 'application/json'};
+    if (nativeEndpoint) {
+      const csrf = octoprint?.getCookie?.('csrf_token');
+      // OctoPrint initializes its base URL and session after loading the client.
+      if (!csrf && attempt < 5) {
+        setTimeout(() => send(data, attempt + 1), 100);
+        return;
+      }
+      if (csrf) headers['X-CSRF-Token'] = csrf;
+    }
+    fetch(nativeEndpoint || '/honeyprint/interactions', {
       method: 'POST', credentials: 'same-origin', keepalive: true,
-      headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)
+      headers, body: JSON.stringify(data)
     }).catch(() => {});
   }
 
@@ -85,20 +105,33 @@
 
   // Page views and in-app navigation (Mainsail and OctoPrint change pages without reloading).
   let current = where();
+  function rememberPage(page) {
+    try { sessionStorage.setItem(PAGE_STORAGE_KEY, page); } catch { /* Storage is optional. */ }
+  }
+  function reportNavigation(from, page) {
+    let name = page.includes('#') ? routeHash().replace(/^#\/?/, '') : page.split('/').filter(Boolean).pop();
+    try { name = decodeURIComponent(name || 'home'); } catch { /* Keep the browser's encoded path. */ }
+    send({action: 'navigate', control: clean(name) || 'home', page, from});
+  }
   const navigated = () => {
     const now = where();
     if (now === current) return;
-    let name = location.pathname.split('/').filter(Boolean).pop() || location.hash.replace(/^#\/?/, '') || 'home';
-    try { name = decodeURIComponent(name); } catch { /* Keep the browser's encoded path. */ }
-    send({action: 'navigate', control: clean(name) || 'home', page: now, from: current});
+    const from = current;
     current = now;
+    rememberPage(now);
+    reportNavigation(from, now);
   };
   for (const method of ['pushState', 'replaceState']) {
     const original = history[method];
-    history[method] = function () { const result = original.apply(this, arguments); setTimeout(navigated, 0); return result; };
+    history[method] = function () { const result = original.apply(this, arguments); navigated(); return result; };
   }
   window.addEventListener('popstate', navigated);
   window.addEventListener('hashchange', navigated);
+  try {
+    const previous = sessionStorage.getItem(PAGE_STORAGE_KEY);
+    if (previous?.startsWith('/') && previous !== current) reportNavigation(previous, current);
+  } catch { /* Page views work when storage is disabled. */ }
+  rememberPage(current);
   send({action: 'page_view', control: clean(document.title) || 'page', page: current});
   window.addEventListener('pagehide', () => send({action: 'page_leave', control: clean(document.title) || 'page', page: where()}));
 
@@ -106,18 +139,38 @@
     const node = event.target && event.target.nodeType === 1 ? event.target : event.target && event.target.parentElement;
     return node ? (node.closest(INTERACTIVE) || node) : null;
   };
-  document.addEventListener('click', event => record('click', target(event)), true);
+  document.addEventListener('click', event => {
+    const control = target(event);
+    record('click', control);
+    if (nativeEndpoint && where().endsWith('/login') && control?.matches('[data-test-id="login-submit"]')) {
+      // OctoPrint's login script handles the click and cancels the form submit.
+      record('submit', control.form || control);
+    }
+  }, true);
   document.addEventListener('dblclick', event => record('double_click', target(event)), true);
   document.addEventListener('contextmenu', event => record('context_menu', target(event)), true);
   document.addEventListener('submit', event => record('submit', event.target), true);
 
+  const EDITABLE = 'input:not([type]), input[type="text"], input[type="password"], input[type="email"], ' +
+    'input[type="search"], input[type="url"], textarea, [contenteditable]:not([contenteditable="false"])';
+  const edited = new WeakSet();
+  document.addEventListener('focusin', event => edited.delete(event.target), true);
+  const recordEdit = element => {
+    if (edited.has(element)) return;
+    edited.add(element);
+    record('input', element);
+  };
+  document.addEventListener('input', event => {
+    const element = event.target?.closest?.(EDITABLE);
+    if (element) recordEdit(element);
+  }, true);
   document.addEventListener('change', event => {
     const element = event.target;
     if (!element || !element.matches) return;
     if (element.matches('input[type="file"]')) {
       for (const file of element.files || []) record('file_select', element, {filename: String(file.name).replace(/[\x00-\x1f]/g, '').slice(0, 240), size_bytes: file.size});
-    } else if (element.matches('input:not([type]), input[type="text"], input[type="password"], input[type="email"], input[type="search"], input[type="url"], textarea, [contenteditable]')) {
-      record('input', element);  // which field was edited, never its contents
+    } else if (element.matches(EDITABLE)) {
+      recordEdit(element);
     } else {
       record('change', element);
     }
@@ -125,7 +178,7 @@
 
   document.addEventListener('keydown', event => {
     const element = event.target;
-    if (event.key === 'Enter' && element && element.matches && element.matches('input, textarea')) record('submit', element);
+    if (event.key === 'Enter' && element?.matches?.('input, textarea') && !element.closest('form')) record('submit', element);
   }, true);
 
   document.addEventListener('drop', event => {
