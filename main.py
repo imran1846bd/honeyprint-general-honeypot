@@ -6,6 +6,8 @@ Printer deployments and read-only state attachment.
 """
 
 import argparse
+import errno
+import os
 from pathlib import Path
 import signal
 import sys
@@ -81,7 +83,16 @@ def main(argv: Optional[Sequence[str]] = None, *,
             result = app.run(duration=args.duration, on_ready=ready)
         finally:
             signal.signal(signal.SIGTERM, previous)
-        print(f"Stopped cleanly; acknowledged {result['telemetry']['acknowledged']} telemetry records.")
+        try:
+            print(f"Stopped cleanly; acknowledged {result['telemetry']['acknowledged']} telemetry records.",
+                  flush=True)
+        except OSError as error:
+            if error.errno not in (errno.EIO, errno.EPIPE, errno.ENXIO):
+                raise
+            # The launcher can finish cleanup after its terminal is gone. Let
+            # Python flush any buffered summary without writing to the closed terminal.
+            with open(os.devnull, 'w') as sink:
+                os.dup2(sink.fileno(), sys.stdout.fileno())
         return 0
     except ModuleNotFoundError as exc:
         if exc.name != 'yaml':
