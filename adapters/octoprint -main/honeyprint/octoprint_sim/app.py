@@ -35,6 +35,62 @@ async def index_handler(request: web.Request) -> web.Response:
     return web.FileResponse(index_path)
 
 
+UI_ACTIONS = frozenset(("click", "double_click", "context_menu", "change", "input", "submit",
+                        "file_select", "file_drop", "page_view", "navigate", "page_leave"))
+UI_FIELDS = {"action", "control", "page", "element", "from", "filename", "size_bytes"}
+
+
+def _ui_text(value, limit):
+    return (isinstance(value, str) and 1 <= len(value) <= limit
+            and not any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff for c in value))
+
+
+def _ui_observation(data):
+    """Same rules as telemetry/ui_capture.py (this app runs in a container without it)."""
+    if not isinstance(data, dict) or not set(data) <= UI_FIELDS:
+        raise ValueError("Invalid UI action")
+    action, control, page = (data.get(key) for key in ("action", "control", "page"))
+    if (not isinstance(action, str) or action not in UI_ACTIONS or not _ui_text(control, 120)
+            or not _ui_text(page, 160) or not page.startswith("/")):
+        raise ValueError("Invalid UI action")
+    event = {"action": action, "control": control, "page": page}
+    if "element" in data:
+        if not _ui_text(data["element"], 40):
+            raise ValueError("Invalid UI element")
+        event["element"] = data["element"]
+    if "from" in data:
+        if action != "navigate" or not _ui_text(data["from"], 160) or not data["from"].startswith("/"):
+            raise ValueError("Invalid navigation origin")
+        event["from"] = data["from"]
+    if action in ("file_select", "file_drop"):
+        name, size = data.get("filename"), data.get("size_bytes")
+        if (not _ui_text(name, 240) or "/" in name or "\\" in name or "\x7f" in name
+                or type(size) is not int or size < 0):
+            raise ValueError("Invalid selected file")
+        event.update(filename=name, size_bytes=size)
+    elif set(data) & {"filename", "size_bytes"}:
+        raise ValueError("Unexpected UI fields")
+    return event
+
+
+async def ui_interaction_handler(request: web.Request) -> web.Response:
+    """Record a browser action reported by static/js/ui_capture.js (no login needed)."""
+    host = request.headers.get("Host", "")
+    origin = request.headers.get("Origin")
+    try:
+        length = int(request.headers.get("Content-Length", "0"))
+        if (request.content_type != "application/json" or not 1 <= length <= 4096
+                or (origin and origin not in {f"http://{host}", f"https://{host}"})):
+            raise ValueError("Invalid UI capture request")
+        event = _ui_observation(json.loads(await request.read()))
+    except (ValueError, TypeError, RecursionError):
+        return web.json_response({"error": "Invalid UI capture request"}, status=400)
+    log_cb = request.app.get("log_callback")
+    if log_cb:
+        log_cb("ui_interaction", event)
+    return web.json_response({})
+
+
 async def terminal_handler(request: web.Request) -> web.Response:
     """Direct terminal G-code endpoint (non-standard, for web UI)."""
     auth = request.app.get("auth")
@@ -192,6 +248,7 @@ def create_web_app(simulator, firmware, config: dict,
 
     # Terminal endpoint (for web UI direct G-code)
     app.router.add_post("/api/terminal", terminal_handler)
+    app.router.add_post("/honeyprint/interactions", ui_interaction_handler)
 
     # WebSocket
     app.router.add_get("/ws", websocket_handler)
