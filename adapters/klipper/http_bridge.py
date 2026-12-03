@@ -2,6 +2,8 @@
 import hashlib
 import hmac
 import json
+import ipaddress
+import uuid
 from hashlib import sha256
 import mimetypes
 from pathlib import Path
@@ -55,7 +57,7 @@ def instrument_frontend(content, *, page=False, service_worker=False):
     return content
 
 
-def browser_host(host_header):
+def browser_host(host_header, *, public=False):
     """The loopback name the browser used, so Mainsail calls the API on the same origin.
 
     Mainsail sends uploads to the hostname in config.json. If the page was opened as
@@ -63,7 +65,16 @@ def browser_host(host_header):
     browser blocked it ("Cannot upload file!") before it reached the printer.
     """
     name=str(host_header or '').rsplit(':',1)[0] if not str(host_header or '').startswith('[') else str(host_header).split(']')[0]+']'
-    return name if name in LOOPBACK_NAMES else '127.0.0.1'
+    if name in LOOPBACK_NAMES:
+        return name
+    if public and name and len(name) <= 253:
+        try:
+            return str(ipaddress.IPv4Address(name))
+        except ValueError:
+            labels = name.rstrip('.').split('.')
+            if all(re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?', part) for part in labels):
+                return name
+    return '127.0.0.1'
 
 
 def native_reason(output):
@@ -106,7 +117,9 @@ class BridgeServer(QuietHandlingMixin, ThreadingHTTPServer):
             raise AdapterError('Klipper bridge workers did not stop')
 
 
-def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_settings=None,printer_profile=None,control_token=None):
+def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_settings=None,printer_profile=None,control_token=None, host='127.0.0.1'):
+    if host not in ('127.0.0.1', '0.0.0.0'):
+        raise ValueError('Invalid Klipper listener host')
     from core.runtime_settings import resolve_settings
     settings=resolve_settings(common_settings)
     class Handler(BaseHTTPRequestHandler):
@@ -116,6 +129,7 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
         def setup(self):
             super().setup();self.connection.settimeout(5)
             self.connection_seen=False;self.connection_started=time.monotonic()
+            self.connection_id = uuid.uuid4().hex
         def handle(self):
             try: super().handle()
             finally:
@@ -148,6 +162,9 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
         def record(self,event):
             # A console command (already recorded as ssh/telnet/mqtt) is not a second web visit.
             if event.get('event_type') in ('http.request','printer.command') and self.internal(): return
+            metadata = event.setdefault('metadata', {})
+            metadata.update(peer=str(self.client_address[0])[:64],
+                            peer_port=self.client_address[1], connection_id=self.connection_id)
             try:
                 if emit(event) is False: raise AdapterError('Evidence rejected')
             except Exception:
@@ -226,7 +243,7 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                         route = 'asset'
                     if path=='/config.json':
                         output=json.dumps({'defaultLocale':'en','defaultMode':'dark','defaultTheme':'mainsail',
-                                           'hostname':browser_host(self.headers.get('Host')),'port':self.server.server_port,'path':None,
+                                           'hostname':browser_host(self.headers.get('Host'), public=self.server.server_address[0]=='0.0.0.0'),'port':self.server.server_port,'path':None,
                                            'instancesDB':'moonraker','instances':[]}).encode()
                         status=200
                     else:
@@ -387,4 +404,4 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                     metadata['route_fingerprint']=sha256(path.encode()).hexdigest()[:12]
                 self.record({'source':'klipper','event_type':'http.request','action':self.command,
                              'outcome':'observed','simulation':True,'metadata':metadata})
-    return BridgeServer(('127.0.0.1',port),Handler)
+    return BridgeServer((host,port),Handler)
