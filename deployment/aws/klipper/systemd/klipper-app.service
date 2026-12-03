@@ -1,0 +1,35 @@
+[Unit]
+Description=HoneyPrint Klipper, Mainsail and virtual AVR printer
+Requires=klipper-guard.service
+Wants=klipper-capture.service
+After=klipper-guard.service klipper-capture.service
+RequiresMountsFor=/data/honeyprint
+BindsTo=data-honeyprint.mount
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=hp-klipper
+Group=hp-interactions
+WorkingDirectory=/opt/honeyprint-klipper/current
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TZ=UTC
+EnvironmentFile=/etc/honeyprint-klipper/engine.env
+ExecStartPre=+/opt/honeyprint-klipper/current/deployment/aws/klipper/verify.sh gate start
+ExecStart=/opt/honeyprint-klipper/current/.venv/bin/python quickstart.py --env-file /etc/honeyprint-klipper/app.env --no-bootstrap
+Restart=on-failure
+RestartSec=12
+TimeoutStopSec=75
+KillMode=mixed
+UMask=0007
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/honeyprint-klipper/current/.honeyprint/launch /data/honeyprint/klipper/interaction_logs
+InaccessiblePaths=-/home -/root -/run/docker.sock -/run/dbus/system_bus_socket -/run/systemd/resolve -/run/containerd -/data/honeyprint/klipper/admin -/data/honeyprint/klipper/active -/data/honeyprint/klipper/segments -/data/honeyprint/klipper/pcap -/data/honeyprint/klipper/archives
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
