@@ -287,11 +287,32 @@ replace_once(
 ''',
 )
 # Give the emulated AVR a wider dispatch window when Docker is busy.
-replace_once(toolhead, 'BUFFER_TIME_START = 0.250', 'BUFFER_TIME_START = 0.500')
+replace_once(toolhead, 'BUFFER_TIME_START = 0.250', 'BUFFER_TIME_START = 1.000')
 replace_once(
     root.parent / 'chelper' / 'serialqueue.c',
     '#define MIN_REQTIME_DELTA 0.100',
-    '#define MIN_REQTIME_DELTA 0.500',
+    '#define MIN_REQTIME_DELTA 0.900',
+)
+clocksync = root.parent / 'clocksync.py'
+replace_once(
+    clocksync,
+    '''        # Update sent_time to clock regression
+        ret = self._update_regression(sent_time, clock)
+''',
+    '''        # The paced AVR can slow down under load and then return to nominal
+        # speed well before the running regression converges. Release queued
+        # commands from the newest sample at nominal speed to send them early.
+        self.serial.set_clock_est(self.mcu_freq, sent_time, clock)
+        ret = self._update_regression(sent_time, clock)
+''',
+)
+replace_once(
+    clocksync,
+    '''        pred_stddev = math.sqrt(self.prediction_variance)
+        self.serial.set_clock_est(new_freq, self.time_avg + TRANSMIT_EXTRA,
+                                  int(self.clock_avg - 3. * pred_stddev))
+''',
+    '',
 )
 replace_once(toolhead, 'class ToolHead:', helper + 'class ToolHead:')
 replace_once(
