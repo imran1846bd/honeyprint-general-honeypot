@@ -1,0 +1,11 @@
+# HoneyPrint repository instructions
+
+The AWS evidence deployment is Klipper-only. Work on its bootstrap, capture, containment and authentication in `deployment/aws/klipper/`. Keep OctoPrint and Custom behavior intact when changing shared code. Retain the existing AVR simulator, Moonraker, Mainsail and interaction schemas.
+
+The public interface is TCP 8080. The authenticated dashboard stays on 127.0.0.1:8090 and uses SSM port forwarding in AWS. The documented temporary bootstrap login must be changed before exposing evidence. Real credentials and operational data stay out of Git. Capture remains a separate systemd process on the external ENI. Treat PCAP inputs and public traffic as untrusted data.
+
+Use the deployment requirements and status notes for invariants, tests and unresolved AWS validation. Changes must preserve UTC week numbering, administrator authentication and existing evidence across redeployments.
+
+- [AWS operator guide](KLIPPER_AWS_DEPLOYMENT_STEPS.md)
+- [Network evidence requirements](docs/KLIPPER_NETWORK_EVIDENCE_REQUIREMENTS.md)
+- [Implementation status](docs/KLIPPER_IMPLEMENTATION_STATUS.md)
