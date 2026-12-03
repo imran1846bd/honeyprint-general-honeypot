@@ -64,8 +64,8 @@ async def main():
  print(json.dumps({'connected':True}),flush=True)
  async def sender():
   while True:
-   line=await asyncio.to_thread(sys.stdin.buffer.readline,1048577)
-   if not line or len(line)>1048576: return
+   line=await asyncio.to_thread(sys.stdin.buffer.readline,6291457)
+   if not line or len(line)>6291456: return
    await ws.write_message(json.loads(line)['message'])
  async def receiver():
   while True:
