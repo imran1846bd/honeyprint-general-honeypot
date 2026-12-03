@@ -355,7 +355,7 @@ def _verdict_html(row):
 
 
 def render_page(rows, findings, *, instance_id='', event_type='', cursor=0, page_size=100,
-                action_token=None, view='all', instances=(), model_status=''):
+                action_token=None, view='all', instances=(), model_status='', navigation=''):
     rows = [row if 'verdict' in row else {**describe_event(row['event']), **row} for row in rows]
     def text(value): return escape(str(value), quote=True)
     def brief(event):
@@ -374,7 +374,7 @@ def render_page(rows, findings, *, instance_id='', event_type='', cursor=0, page
             '<span class="tag">Local SQLite evidence</span>',
             '<span class="tag" id="live-status">'+('Live · updates every 3 seconds' if cursor == 0 else 'Older events · static page')+'</span>',
             '<span class="tag" id="model-status">'+text(model_status or 'Rules only')+'</span></div></div>',
-            '<div class="cards">', card('c-total', 'Stored events'), card('c-inter', 'Recent interactions'),
+            navigation, '<div class="cards">', card('c-total', 'Stored events'), card('c-inter', 'Recent interactions'),
             card('c-susp', 'Mapped to ATT&amp;CK'), card('c-high', 'High severity'), card('c-stream', 'Print stream lines'),
             card('c-find', 'Rule findings'), '</div>',
             '<p class="note">Counts cover the latest 1000 interactions for the current filter.</p>',
@@ -470,7 +470,7 @@ def model_label(predictions, timeout=5):
 
 
 def create_server(database: Path, *, alerts: Path | None = None, predictions: Path | None = None,
-                  port=8090, page_size=100, request_timeout=2, sqlite_timeout=5):
+                  port=8090, page_size=100, request_timeout=2, sqlite_timeout=5, access=None):
     from core.runtime_settings import resolve_settings
     resolve_settings({'dashboard_page_size': page_size, 'dashboard_request_timeout_seconds': request_timeout,
                       'sqlite_busy_timeout_seconds': sqlite_timeout})
@@ -520,7 +520,19 @@ def create_server(database: Path, *, alerts: Path | None = None, predictions: Pa
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
             self.end_headers(); self.wfile.write(body)
+        def authorize(self, method):
+            if access is None:
+                return True
+            try:
+                return not access.handle(self, method)
+            except (ValueError, UnicodeError):
+                self.respond(400, {'error': 'invalid dashboard request'})
+            except (OSError, sqlite3.Error):
+                self.respond(503, {'error': 'dashboard unavailable'})
+            return False
         def do_GET(self):
+            if not self.authorize('GET'):
+                return
             try:
                 route = urlsplit(self.path)
                 if route.path == '/api/logs/download':
@@ -621,11 +633,14 @@ def create_server(database: Path, *, alerts: Path | None = None, predictions: Pa
                                                     event_type=kind, cursor=before, page_size=page_size,
                                                     action_token=action_token, view=view,
                                                     instances=instances,
-                                                    model_status=model_label(predictions, sqlite_timeout)),
+                                                    model_status=model_label(predictions, sqlite_timeout),
+                                                    navigation=access.navigation(self.monitor_session) if access else ''),
                                    'text/html; charset=utf-8')
             except (ValueError, OverflowError): self.respond(400, {'error': 'invalid query or evidence'})
             except (OSError, sqlite3.Error): self.respond(503, {'error': 'evidence unavailable'})
         def do_POST(self):
+            if not self.authorize('POST'):
+                return
             if self.path != '/api/logs/clear':
                 self.respond(405, {'error': 'unsupported dashboard action'}); return
             try:
