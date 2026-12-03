@@ -1,0 +1,25 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListDeploymentObjectsOnly",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::MY_BUCKET_NAME",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": ["honeyprint/klipper/MY_DEPLOYMENT_ID/archives/*", "honeyprint/klipper/MY_DEPLOYMENT_ID/manifests/*"]
+        }
+      }
+    },
+    {
+      "Sid": "WriteVerifyAndAbortOwnMultipart",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:GetObject", "s3:GetObjectVersion", "s3:AbortMultipartUpload"],
+      "Resource": [
+        "arn:aws:s3:::MY_BUCKET_NAME/honeyprint/klipper/MY_DEPLOYMENT_ID/archives/*",
+        "arn:aws:s3:::MY_BUCKET_NAME/honeyprint/klipper/MY_DEPLOYMENT_ID/manifests/*"
+      ]
+    }
+  ]
+}
