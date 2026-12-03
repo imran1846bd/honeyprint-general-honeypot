@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule Klipper evidence maintenance
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00 UTC
+Persistent=true
+AccuracySec=30s
+Unit=klipper-finalize.service
+
+[Install]
+WantedBy=timers.target
