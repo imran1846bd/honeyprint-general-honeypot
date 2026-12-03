@@ -56,6 +56,17 @@ class OctoPrintAuth:
             return True
         return False
 
+    async def logout_handler(self, request: web.Request) -> web.Response:
+        origin = request.headers.get('Origin')
+        host = request.headers.get('Host', '')
+        if origin and origin not in {f'http://{host}', f'https://{host}'}:
+            return web.json_response({'error': 'Invalid logout origin'}, status=403)
+        if self._sessions.pop(request.cookies.get('octoprint_session', ''), None) and self._log_callback:
+            self._log_callback('logout', {'status': 204})
+        response = web.Response(status=204)
+        response.del_cookie('octoprint_session')
+        return response
+
     def check_request(self, request: web.Request) -> bool:
         """
         Check if a request is authenticated.
