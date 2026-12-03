@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule Klipper S3 uploads and retry due backups
+
+[Timer]
+OnCalendar=*-*-* *:02/5:00 UTC
+Persistent=true
+AccuracySec=30s
+Unit=klipper-upload.service
+
+[Install]
+WantedBy=timers.target
