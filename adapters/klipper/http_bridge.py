@@ -5,6 +5,7 @@ import json
 from hashlib import sha256
 import mimetypes
 from pathlib import Path
+import re
 import threading
 import tempfile
 import time
@@ -15,7 +16,7 @@ from core.quiet_http import QuietHandlingMixin
 from adapters.klipper.native_transport import request, upload_file
 from adapters.klipper.uploads import UploadRejected,prepare_upload,prepare_upload_file
 from core.gcode_files import safe_label,valid_gcode_name
-from adapters.klipper.websocket_bridge import serve,command_events
+from adapters.klipper.websocket_bridge import serve,command_events,read_exact
 from telemetry.ui_capture import SCRIPT, observation
 
 GET_ROUTES={
@@ -34,6 +35,21 @@ POST_ROUTES={
 
 
 LOOPBACK_NAMES=('127.0.0.1','localhost','[::1]')
+CAPTURE_TAG = b'<script src="/honeyprint-interactions.js"></script>'
+CAPTURE_REVISION = sha256(CAPTURE_TAG + SCRIPT).hexdigest()[:16].encode()
+
+
+def instrument_frontend(content, *, page=False, service_worker=False):
+    if page:
+        # Install navigation listeners before the Mainsail router starts.
+        result, injected = re.subn(br'</head\s*>', lambda match: CAPTURE_TAG + match[0], content, count=1, flags=re.I)
+        return result if injected else CAPTURE_TAG + content
+    if service_worker:
+        # The upstream worker precaches /index.html. Refresh existing caches
+        # when the bridge starts serving instrumented HTML or changes the script.
+        return re.sub(br'(url:"index\.html",revision:")([a-f0-9]+)(")',
+                      lambda match: match[1] + match[2] + CAPTURE_REVISION + match[3], content, count=1)
+    return content
 
 
 def browser_host(host_header):
@@ -180,13 +196,18 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                 path=url.path;query=parse_qs(url.query,keep_blank_values=True)
                 if path=='/honeyprint/interactions' and self.command=='POST':
                     route=path
-                    size=int(self.headers.get('Content-Length','0'))
+                    lengths = self.headers.get_all('Content-Length', [])
+                    size = int(lengths[0]) if len(lengths) == 1 else 0
                     origin=self.headers.get('Origin')
-                    if (self.headers.get('Content-Type')!='application/json' or not 1 <= size <= 1024
-                            or self.headers.get('Transfer-Encoding')
-                            or (origin and origin != 'http://' + self.headers.get('Host',''))):
+                    host = self.headers.get('Host', '')
+                    if (self.headers.get_content_type() != 'application/json' or not 1 <= size <= 4096
+                            or 'Transfer-Encoding' in self.headers
+                            or (origin and origin not in {f'http://{host}', f'https://{host}'})):
                         raise ValueError('Invalid browser observation')
-                    event=observation(json.loads(self.rfile.read(size)))
+                    try:
+                        event = observation(json.loads(read_exact(self.rfile, size)))
+                    except (EOFError, RecursionError) as error:
+                        raise ValueError('Invalid browser observation') from error
                     self.record(event)
                     status=204;output=b''
                 elif path=='/honeyprint-interactions.js' and self.command=='GET' and frontend is not None:
@@ -194,7 +215,12 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                 elif path=='/server/honeyprint/profile' and self.command=='GET':
                     route=path;status=200;output=json.dumps(printer_profile or {}).encode()
                 elif frontend is not None and self.command=='GET' and not path.startswith(('/server/','/printer/','/machine/','/access/')):
-                    route='frontend' if path=='/' else 'asset'
+                    page = path in ('/', '/index.html')
+                    route='frontend' if page else 'asset'
+                    if page and '__WB_REVISION__' not in query:
+                        spa_route = '/'
+                    elif page:
+                        route = 'asset'
                     if path=='/config.json':
                         output=json.dumps({'defaultLocale':'en','defaultMode':'dark','defaultTheme':'mainsail',
                                            'hostname':browser_host(self.headers.get('Host')),'port':self.server.server_port,'path':None,
@@ -206,7 +232,7 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                         # addresses such as /files or /console (no file extension) load index.html,
                         # so reloading a page works. Missing files (/.env, /x.php) stay 404.
                         spa_page=path!='/' and '.' not in path.rsplit('/',1)[-1] and not file.is_file()
-                        if path=='/' or spa_page:
+                        if page or spa_page:
                             file=Path(frontend)/'index.html'
                             if spa_page:
                                 route='frontend';spa_route=safe_label(unquote(path),160,path=True)
@@ -215,8 +241,7 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                         else:
                             if file.stat().st_size>16777216: raise ValueError()
                             output=file.read_bytes();content_type=mimetypes.guess_type(str(file))[0] or 'application/octet-stream';status=200
-                            if path=='/' or spa_page:
-                                output=output.replace(b'</body>', b'<script src="/honeyprint-interactions.js" defer></script></body>')
+                            output = instrument_frontend(output, page=page or spa_page, service_worker=path=='/sw.js')
                 else:
                     download=path.startswith('/server/files/gcodes/')
                     allowed=(path in POST_ROUTES if post else path in GET_ROUTES or download)
