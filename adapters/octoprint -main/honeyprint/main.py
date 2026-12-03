@@ -44,6 +44,9 @@ def emit_framework_evidence(category, data):
         flag, source, kind = "requests", "api", "auth.login"
         action = "login"
         outcome = "accepted" if data.get("success") else "rejected"
+    elif category == "logout":
+        flag, source, kind = "requests", "api", "auth.logout"
+        action, outcome = "logout", "accepted"
     elif category == "gcode":
         flag, source, kind = "commands", "gcode", "printer.command"
         match = re.match(r"^[GMT][0-9]{1,5}(?:\.[0-9]{1,3})?(?![0-9])",
@@ -59,6 +62,9 @@ def emit_framework_evidence(category, data):
                   "print_cancelled": "cancel", "print_completed": "complete"}.get(data["event_type"])
         kind = "printer.job" if action else "printer.state"
         action, outcome = action or data["event_type"], "observed"
+    elif category == "ui_interaction":
+        flag, source, kind = "requests", "webui", "ui.interaction"
+        action, outcome = data["action"], "observed"
     elif category == "api_interaction":
         flag, source, kind = "requests", "api", "api.interaction"
         action, outcome = data["action"], "observed"
@@ -71,7 +77,8 @@ def emit_framework_evidence(category, data):
                "elapsed_time": "elapsed_seconds"}
     for key in ("ip", "path", "status", "elapsed_ms", "filename", "size", "file_size",
                 "reason", "content_hash", "progress", "state", "line", "total_lines",
-                "estimated_seconds", "estimated_remaining", "elapsed_time", "current_layer", "total_layers"):
+                "estimated_seconds", "estimated_remaining", "elapsed_time", "current_layer", "total_layers",
+                "control", "page", "element", "from", "size_bytes"):
         value = data.get(key)
         label = aliases.get(key, key)
         if isinstance(value, str):
