@@ -66,13 +66,20 @@ class KlipperEnvironment:
         from deployment.docker.klipper.settings import resolve_klipper_settings
         native = resolve_klipper_settings(settings)
         try:
-            docker('network', 'create', '--internal', '--label',
-                   'org.honeyprint.owner=' + self.token, self.network)
-            self.created_network = True
-            docker('run', '--detach', '--name', self.name, '--network', self.network,
-                   '--label', 'org.honeyprint.owner=' + self.token,
+            network = 'none'
+            containment_label = []
+            if os.environ.get('HONEYPRINT_KLIPPER_NO_NETWORK') == '1':
+                containment_label = ['--label', 'org.honeyprint.aws.klipper=1']
+            else:
+                docker('network', 'create', '--internal', '--label',
+                       'org.honeyprint.owner=' + self.token, self.network)
+                self.created_network = True
+                network = self.network
+            docker('run', '--detach', '--name', self.name, '--network', network,
+                   '--label', 'org.honeyprint.owner=' + self.token, *containment_label,
                    '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
-                   '--pids-limit=128', '--memory=1g', '--cpus=4',  # emulated MCU + Klipper + Moonraker; 2 starved the heater loop
+                   '--pids-limit=128', '--memory=1g',
+                   f'--cpus={min(4, os.cpu_count() or 1)}',
                    '--log-opt=max-size=10m', '--log-opt=max-file=3',
                    '--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=64m,uid=10001,gid=10001,mode=0700',
                    '--tmpfs=/data:rw,nosuid,nodev,noexec,size=256m,uid=10001,gid=10001,mode=0700',
