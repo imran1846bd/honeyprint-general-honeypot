@@ -15,6 +15,30 @@ import pysimulavr
 from extras.thermistor import Thermistor
 
 
+class MonotonicPacing(pysimulavr.PySimulationMember):
+    """Keep virtual clock pacing independent of wall-clock adjustments."""
+
+    def __init__(self, rate):
+        super().__init__()
+        self.clock = pysimulavr.SystemClock.Instance()
+        self.rate = rate
+        self.interval_ns = 1_000_000
+        self.catch_up_ns = 10_000_000
+        self.origin_clock = self.clock.GetCurrentTime()
+        self.origin_host = time.monotonic_ns()
+        self.clock.Add(self)
+
+    def DoStep(self, true_hw_step):
+        elapsed = (self.clock.GetCurrentTime() - self.origin_clock) / self.rate
+        ahead = self.origin_host + elapsed - time.monotonic_ns()
+        if ahead > 0:
+            time.sleep(ahead / 1_000_000_000)
+        elif ahead < -self.catch_up_ns:
+            # Keep the backlog bounded after the Docker VM pauses or is briefly busy.
+            self.origin_host += int(-ahead - self.catch_up_ns)
+        return self.interval_ns
+
+
 class ThermalPins(pysimulavr.PySimulationMember):
     def __init__(self, device):
         super().__init__()
@@ -73,6 +97,7 @@ def main():
             retained.append(ThermalPins(device))
             return device
     pysimulavr.AvrFactory = Factory
+    avrsim.Pacing = MonotonicPacing
     avrsim.main()
 
 
