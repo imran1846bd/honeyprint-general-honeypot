@@ -254,13 +254,13 @@ def activity_technique(features):
 
     ``features`` needs event_type, action and, where present, command, method
     and route_family (as built by telemetry/analysis/ml_service.FeatureState).
-    Returns BENIGN only for printer telemetry that no one sent.
+    Status and session-end records can be kept as evidence without a technique.
     """
     kind = str(features.get('event_type') or '')
     action = str(features.get('action') or '').lower()
     words = str(features.get('command') or '').lower().split(maxsplit=1)
     verb = words[0] if words else ''
-    if kind in SYSTEM_EVENTS or (kind == 'printer.job' and action == 'progress'):
+    if kind in SYSTEM_EVENTS or kind == 'auth.logout' or (kind == 'printer.job' and action == 'progress'):
         return BENIGN
     if kind in LOGINS:
         return 'T1078'
