@@ -49,12 +49,16 @@ def emit_framework_evidence(category, data):
         match = re.match(r"^[GMT][0-9]{1,5}(?:\.[0-9]{1,3})?(?![0-9])",
                          str(data.get("command", "")), re.IGNORECASE)
         action, outcome = (match.group().upper() if match else "unknown"), "observed"
-    elif category == "file_upload":
-        flag, source, kind = "requests", "api", "file.upload"
-        action, outcome = "upload", "accepted"
+    elif category in {"file_upload", "file_upload_rejected"}:
+        flag, source, kind = "requests", "api", "file.artifact"
+        action = "upload"
+        outcome = "accepted" if category == "file_upload" else "rejected"
     elif category == "print_session":
-        flag, source, kind = "state_changes", "printer", "printer.state"
-        action, outcome = data["event_type"], "observed"
+        flag, source = "state_changes", "printer"
+        action = {"print_started": "start", "print_paused": "pause", "print_resumed": "resume",
+                  "print_cancelled": "cancel", "print_completed": "complete"}.get(data["event_type"])
+        kind = "printer.job" if action else "printer.state"
+        action, outcome = action or data["event_type"], "observed"
     elif category == "api_interaction":
         flag, source, kind = "requests", "api", "api.interaction"
         action, outcome = data["action"], "observed"
@@ -63,13 +67,17 @@ def emit_framework_evidence(category, data):
     if os.environ.get(f"HONEYPRINT_CAPTURE_{flag.upper()}") != "1":
         return
     metadata = {}
-    for key in ("ip", "path", "status", "elapsed_ms", "filename", "size",
-                "content_hash", "progress", "state", "line"):
+    aliases = {"size": "size_bytes", "file_size": "size_bytes", "content_hash": "sha256",
+               "elapsed_time": "elapsed_seconds"}
+    for key in ("ip", "path", "status", "elapsed_ms", "filename", "size", "file_size",
+                "reason", "content_hash", "progress", "state", "line", "total_lines",
+                "estimated_seconds", "estimated_remaining", "elapsed_time", "current_layer", "total_layers"):
         value = data.get(key)
+        label = aliases.get(key, key)
         if isinstance(value, str):
-            metadata[key] = value[:512]
+            metadata[label] = value[:512]
         elif type(value) in (int, bool) or type(value) is float and math.isfinite(value):
-            metadata[key] = value
+            metadata[label] = value
     print("HONEYPRINT_EVIDENCE " + json.dumps({
         "source": source, "event_type": kind, "action": action,
         "outcome": outcome, "simulation": True, "metadata": metadata,

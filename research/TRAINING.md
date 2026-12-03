@@ -1,4 +1,4 @@
-# HoneyPrint MITRE ATT&CK classifier (dataset v9)
+# HoneyPrint MITRE ATT&CK classifier (dataset v10)
 
 Every interaction on the dashboard is classified the way https://attack.mitre.org/ is organised:
 
@@ -16,6 +16,18 @@ Each tactic lists the techniques detected under it. Every interaction gets a MIT
 
 All labels are Enterprise techniques from ATT&CK **v20.1**, and each one is a technique that ATT&CK lists under the tactic shown. A test checks this.
 `configs/reference/mitre_techniques.csv` holds the reference, extracted from the official STIX bundles.
+
+## What changed in v10
+
+- Fresh real interactions from the live honeypot on OctoPrint and Klipper: web UI clicks and page changes, OctoPrint terminal and API G-code, print job events, and uploads. These are capped at 40 rows per kind of interaction and used only for training.
+- The reference now includes T1595.001 Scanning IP Blocks and T1595.002 Vulnerability Scanning. Port scans and probes (`network.connection`) are classified by the dashboard rules.
+- Labels and features are the same as in v9.
+- The dataset lives in the project's `dataset/` folder.
+- Results on held-out runs:
+  - 88.3% of events pass the gate (0.81), with 99.9% accuracy (v9: 98.1%).
+  - Routine use: 99.0% correct. Attacks: 97.1% correct.
+  - Moving to a platform the model has not seen works better for the custom lab (macro F1 0.76, v9: 0.63).
+- On live evidence, the model now decides OctoPrint API requests, printer commands, print jobs and most UI events itself instead of handing them to the rules. On real events it never saw (`.honeyprint/temp-demo`), it agreed with the rules on every event above the gate.
 
 ## What changed in v9
 
@@ -167,13 +179,15 @@ The intent comes from the command's arguments, but the arguments themselves are 
 
 ## Train in Colab
 
-1. Open `~/Desktop/dataset/HoneyPrint_ATTACK_Enterprise_v9/HoneyPrint_ATTACK_Training_v9.ipynb` in Google Colab.
+The trained model is already installed; retrain only after adding data.
+
+1. Open `dataset/HoneyPrint_ATTACK_Enterprise_v10/HoneyPrint_ATTACK_Training_v10.ipynb` in Google Colab.
 2. Click Runtime → Run all. Progress (step, trees done, time left) is printed while it trains.
-3. When asked, upload `honeyprint_attack_v9.csv` and `attack_taxonomy.csv`.
-4. Download `HoneyPrint_ATTACK_Model_v9.zip`, then install it:
+3. When asked, upload `honeyprint_attack_v10.csv` and `attack_taxonomy.csv`.
+4. Download `HoneyPrint_ATTACK_Model_v10.zip`, then install it:
 
 ```bash
-./.venv/bin/python research/install_model.py ~/Downloads/HoneyPrint_ATTACK_Model_v9.zip
+./.venv/bin/python research/install_model.py ~/Downloads/HoneyPrint_ATTACK_Model_v10.zip
 ```
 
 5. Restart `./run.sh`.
@@ -194,20 +208,21 @@ sh research/run_routine_sessions.sh r1 r2 r3
 
 ```bash
 ./.venv/bin/python research/build_attack_dataset.py \
-  --base ~/Desktop/dataset/HoneyPrint_ATTACK_Enterprise_v9/honeyprint_attack_v9.csv \
+  --base dataset/HoneyPrint_ATTACK_Enterprise_v10/honeyprint_attack_v10.csv \
   --scenario-db .honeyprint/attack-scenarios/events.sqlite3 \
   --scenario-labels .honeyprint/attack-scenarios/labels.csv \
   --scenario-db .honeyprint/routine-sessions/events.sqlite3 \
   --scenario-labels .honeyprint/routine-sessions/labels.csv \
+  --observed-db .honeyprint/research-dataset/events.sqlite3 \
   --observed-db .honeyprint/quickstart/events.sqlite3 \
-  --output-dir ~/Desktop/dataset/HoneyPrint_ATTACK_Enterprise_v9
+  --output-dir dataset/HoneyPrint_ATTACK_Enterprise_v10
 ```
 
 3. Regenerate the notebook:
 
 ```bash
 ./.venv/bin/python research/make_colab_notebook.py \
-  ~/Desktop/dataset/HoneyPrint_ATTACK_Enterprise_v9/HoneyPrint_ATTACK_Training_v9.ipynb
+  dataset/HoneyPrint_ATTACK_Enterprise_v10/HoneyPrint_ATTACK_Training_v10.ipynb
 ```
 
 To add a new technique:

@@ -4,6 +4,7 @@ Commands mutate a detached candidate; rejected commands leave state unchanged.
 This is a simulation subset, not a Klipper MCU or a complete firmware parser.
 """
 from copy import deepcopy
+import math
 import re
 from plugins.simulators.motion import MotionModel, number
 from plugins.simulators.thermal import ThermalModel
@@ -23,6 +24,7 @@ class PrinterSimulator:
         self.relative = False
         self.extrusion_relative = False
         self.powered = True
+        self.print_layers = {}
 
     def snapshot(self):
         return {'simulation': True, 'position': dict(self.motion.position),
@@ -32,6 +34,7 @@ class PrinterSimulator:
                 'extrusion_position': self.extrusion.position,
                 'consumed_mm': self.extrusion.consumed, 'volume_mm3': self.extrusion.volume,
                 'powered': self.powered,
+                'print_layers': dict(self.print_layers),
                 'sensors': self.sensors.read(temperature=self.hotend.temperature, position=self.motion.position)}
 
     def step(self, seconds):
@@ -46,6 +49,12 @@ class PrinterSimulator:
         if not isinstance(text, str) or not 1 <= len(text) <= 4096:
             raise ValueError('Invalid command')
         tokens = text.split(';', 1)[0].upper().split()
+        if tokens and tokens[0] == 'SET_PRINT_STATS_INFO':
+            if not self.powered or len(tokens) != 2 or not re.fullmatch(r'(?:CURRENT|TOTAL)_LAYER=[0-9]{1,6}', tokens[1]):
+                raise ValueError('Invalid print layer information')
+            layer, value = tokens[1].split('=')
+            self.print_layers[layer.lower()] = int(value)
+            return {'response': 'ok', 'simulation': True, 'gcode': tokens[0]}
         if not tokens or not re.fullmatch(r'[GM][0-9]{1,3}', tokens[0]):
             raise ValueError('Invalid command code')
         params = {}
@@ -72,9 +81,20 @@ class PrinterSimulator:
             if code == 'G28': self.motion.home()
             elif code in ('G90', 'G91'): self.relative = code == 'G91'
             else: self.extrusion_relative = code == 'M83'
-        elif code in ('M104', 'M140') and set(params) == {'S'}:
-            if code == 'M140' and not self.heated_bed: raise ValueError('No heated bed')
-            (self.hotend if code == 'M104' else self.bed).set_target(params['S'])
+        elif code in ('M104', 'M109', 'M140', 'M190') and set(params) == {'S'}:
+            bed = code in ('M140', 'M190')
+            if bed and not self.heated_bed: raise ValueError('No heated bed')
+            heater = self.bed if bed else self.hotend
+            heater.set_target(params['S'])
+            if code in ('M109', 'M190') and params['S'] > heater.ambient:
+                difference = abs(heater.target - heater.temperature)
+                if difference > 1.0:
+                    self.step(heater.time_constant * math.log(difference))
+        elif code == 'G92' and set(params) == {'E'}:
+            self.extrusion.position = params['E']
+        elif code == 'M400' and not params:
+            distance = math.dist(self.motion.position.values(), self.motion.target.values())
+            self.step(min(distance / self.motion.speed, 3600.0))
         elif code in ('G0', 'G1') and params and set(params) <= set('XYZEF'):
             if self.sensors.thermistor_fault: raise ValueError('Thermistor fault')
             coordinates = {axis.lower(): value for axis, value in params.items() if axis in 'XYZ'}

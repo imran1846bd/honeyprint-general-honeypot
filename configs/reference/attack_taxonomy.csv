@@ -1,5 +1,7 @@
 label,section,tactic_id,technique_id,technique,subtechnique_id,subtechnique,subsection,mitre_domain,mitre_url,severity,behaviour
 T1595,Reconnaissance,TA0043,T1595,Active Scanning,,,Active Scanning,Enterprise,https://attack.mitre.org/techniques/T1595,low,Web interface request or a failed / rejected endpoint request
+T1595.001,Reconnaissance,TA0043,T1595,Active Scanning,T1595.001,Scanning IP Blocks,Active Scanning › Scanning IP Blocks,Enterprise,https://attack.mitre.org/techniques/T1595/001,low,Port scan: connection to a printer port closed without a request
+T1595.002,Reconnaissance,TA0043,T1595,Active Scanning,T1595.002,Vulnerability Scanning,Active Scanning › Vulnerability Scanning,Enterprise,https://attack.mitre.org/techniques/T1595/002,medium,"Service / vulnerability probe (nmap -sV, malformed request, scanner tool)"
 T1595.003,Reconnaissance,TA0043,T1595,Active Scanning,T1595.003,Wordlist Scanning,Active Scanning › Wordlist Scanning,Enterprise,https://attack.mitre.org/techniques/T1595/003,low,Repeated requests for non-existent paths
 T1592.003,Reconnaissance,TA0043,T1592,Gather Victim Host Information,T1592.003,Firmware,Gather Victim Host Information › Firmware,Enterprise,https://attack.mitre.org/techniques/T1592/003,low,"Firmware identity query from a console (M115, version)"
 T1190,Initial Access,TA0001,T1190,Exploit Public-Facing Application,,,Exploit Public-Facing Application,Enterprise,https://attack.mitre.org/techniques/T1190,medium,Unauthenticated write request to the printer API

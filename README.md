@@ -120,11 +120,13 @@ For a short verification that stops automatically after readiness, run `./run.sh
 
 ### What a GitHub clone contains
 
-The Git package includes the framework code, platform configuration, the OctoPrint and Klipper source under `plat/`, and the reviewed v9 model under `models/`. It excludes your `.env`, uploaded files, evidence databases, installed Python environments, Docker images, build caches, and the framework's local test suite. The first run creates `.env` from `.env.example`, installs dependencies, prepares the selected platform, and creates fresh runtime storage in `.honeyprint/`. Internet access is needed for the initial dependency and frontend downloads. Use Ctrl-C to stop the services; the next `./run.sh` reuses prepared local dependencies.
+The Git package includes the framework code, platform configuration, the OctoPrint and Klipper source under `plat/`, and the reviewed v10 model under `models/`. It excludes your `.env`, uploaded files, evidence databases, installed Python environments, Docker images, build caches, and the framework's local test suite. The first run creates `.env` from `.env.example`, installs dependencies, prepares the selected platform, and creates fresh runtime storage in `.honeyprint/`. Internet access is needed for the initial dependency and frontend downloads. Use Ctrl-C to stop the services; the next `./run.sh` reuses prepared local dependencies.
 
 The default template selects OctoPrint at `http://127.0.0.1:8084` and the analyst dashboard at `http://127.0.0.1:8090`. Optional SSH, Telnet and MQTT listeners use ports 2223, 2323 and 1884 when enabled. To use Klipper, set `HONEYPRINT_PLATFORM=klipper` in `.env` and ensure Docker is running. To use your own custom backend, select `custom` and configure `configs/platforms/custom.yaml`. Runtime logs remain local and are never part of the GitHub package.
 
 OctoPrint Main serves the bundled `adapters/octoprint -main` application on the loopback address and stores files and logs in its Docker volumes. The same SSH, Telnet, MQTT and analyst settings apply to OctoPrint Main. Its default instance ID is `octo_main_01`, so its MQTT topics start with `honeyprint/octo_main_01/`. Web/API activity, G-code commands, uploads and print state events join companion activity in the shared evidence database when their capture options are enabled. To switch to the native OctoPrint integration, set `HONEYPRINT_PLATFORM=octoprint` and restart `./run.sh`.
+
+OctoPrint Main preserves local upload names and file bytes up to 32 MiB per file. Text G-code runs in the simulator. BGCODE files are available for storage and download. To replace the file used by an active print, finish or cancel the job first.
 
 To add the simulated SSH printer console in a managed framework mode, set these values in `.env` and restart:
 
@@ -205,9 +207,9 @@ python: ''
 health_path: /
 ```
 
-The service can run on another port or host, and the URL can include a base path. Users interact with **http://127.0.0.1:8084**; HoneyPrint forwards requests to the configured service and records methods and response status in the shared database. Stopping HoneyPrint closes its local bridge and leaves the external service running. Requests sent directly to the upstream service bypass HoneyPrint capture.
+The service can run on another port or host, and the URL can include a base path. Users interact with **http://127.0.0.1:8084**. HoneyPrint records the request method, path, status and timing in the shared database. The bridge also captures browser interactions on HTML pages that allow the HoneyPrint script to run. Stopping HoneyPrint closes its local bridge and leaves the external service running. Requests sent directly to the upstream service bypass HoneyPrint capture.
 
-Give either a custom code path or API URL. The API URL must not contain credentials, a query or a fragment. The custom bridge supports ordinary HTTP GET, POST, PUT and DELETE, with requests up to 1 MiB and responses up to 2 MiB. WebSocket, continuous video streams and non-HTTP protocols require a dedicated adapter. The native OctoPrint and Klipper integrations have their own platform-specific streaming support.
+Give either a custom code path or API URL. The API URL must not contain credentials, a query or a fragment. The custom bridge supports HTTP GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS, with requests up to 1 MiB and responses up to 2 MiB. WebSocket, continuous video streams and non-HTTP protocols require a dedicated adapter. The native OctoPrint and Klipper integrations have their own platform-specific streaming support.
 
 ## Keep framework logs in one place
 
@@ -234,9 +236,9 @@ The terminal prints its URL and port after readiness. Open http://127.0.0.1:8090
 
 ### Optional live ML classification
 
-The repository includes `models/HoneyPrint_ATTACK_Model_v9.zip`, and `.env.example` selects it with `HONEYPRINT_ML_MODEL_ZIP=models/HoneyPrint_ATTACK_Model_v9.zip`. Restart `./run.sh` after changing the model path. The launcher checks the archive and starts the model worker after evidence storage is ready. It installs the pinned packages in `requirements-ml.txt` into the local environment if needed. The dashboard's **Attack classification** column and CSV download then include the model's section, subsection, confidence and review status as each stored interaction is processed. The `/api/live` and `/api/events` responses include an `ml_prediction` object. All predictions are stored separately in `analysis.sqlite3`; raw events in `events.sqlite3` are unchanged.
+The repository includes `models/HoneyPrint_ATTACK_Model_v10.zip`, and `.env.example` selects it with `HONEYPRINT_ML_MODEL_ZIP=models/HoneyPrint_ATTACK_Model_v10.zip`. Restart `./run.sh` after changing the model path. The launcher checks the archive and starts the model worker after evidence storage is ready. It installs the pinned packages in `requirements-ml.txt` into the local environment if needed. The dashboard's **Attack classification** column and CSV download then include the model's section, subsection, confidence and review status as each stored interaction is processed. The `/api/live` and `/api/events` responses include an `ml_prediction` object. All predictions are stored separately in `analysis.sqlite3`; raw events in `events.sqlite3` are unchanged.
 
-The **AM process mapping** column uses explicit event and route rules. The v9 classifier proposes ATT&CK technique IDs; low-confidence or unsupported event types use transparent classification rules. Routine honeypot use is mapped to its closest observable technique, which does not establish attacker intent. The model was trained on controlled scenarios, so its confidence is not proof of an attack. Keep new private models and runtime evidence under `.honeyprint/`; only the reviewed starter model is bundled. Stop the current run with Ctrl-C before replacing the model or changing this setting.
+The **AM process mapping** column uses explicit event and route rules. The v10 classifier proposes ATT&CK technique IDs; low-confidence or unsupported event types use transparent classification rules. A rule detection is never shown as something milder: if the rule finds a more severe technique (for example a temperature outside the safe range, T1565), the rule's technique is kept even when the model is confident. Sending the same file content again does not count as a new version. Routine honeypot use is mapped to its closest observable technique, which does not establish attacker intent. The model was trained on controlled scenarios, so its confidence is not proof of an attack. Keep new private models and runtime evidence under `.honeyprint/`; only the reviewed starter model is bundled. Stop the current run with Ctrl-C before replacing the model or changing this setting.
 
 ## Profiles and advanced configuration
 
@@ -400,7 +402,7 @@ instances:
     instrumentation: {plugin: honeyprint_audit, http: true, gcode: true}
 ```
 
-The intended OctoPrint adapter resolves a validated recipe, prepares the real server, configures its virtual printer/profile and installs a framework-owned audit bridge. OctoPrint's normal UI and API handle commands. The bridge passively emits observable request, authentication, file, G-code and state events. Clicks that do not produce server requests require separate frontend instrumentation.
+The intended OctoPrint adapter resolves a validated recipe, prepares the real server, configures its virtual printer/profile and installs a framework-owned audit bridge. OctoPrint's normal UI and API handle commands. The bridge passively emits observable request, authentication, file, G-code and state events. This covers G-code typed in the OctoPrint terminal or sent through the API, and requests outside `/api/`: page loads, unknown paths (kept as a short fingerprint) and the client's user agent, so scanner and wordlist tools are classified as T1595.002 and T1595.003. The dashboard lists a successful request when it comes from a scanner tool; routine successful GETs stay hidden. Clicks that do not produce server requests require separate frontend instrumentation.
 
 Verification requires a working UI, supported virtual printer responses, an observed test command, an event persisted with instance ID `octo_01`, and correct stop/restart behavior. Virtual printer responses do not establish physical extrusion or measurement fidelity.
 
@@ -421,7 +423,7 @@ instances:
 
 The intended adapter selects a tested recipe for the Klipper host, Moonraker API and Mainsail frontend. Klipper expects microcontroller communication, so a hardware-free deployment requires a compatible virtual MCU or validated simulation backend. A YAML flag alone does not provide that dependency. Backend readiness must be confirmed before the instance is reported healthy.
 
-Moonraker WebSocket subscriptions, API monitoring and Klipper/G-code observation feed a bridge that normalizes platform-native records. Verification must check temperature/status coherence across Mainsail, Moonraker and simulated execution state. Without a validated MCU backend, validation must report an unsupported capability.
+Moonraker WebSocket subscriptions, API monitoring and Klipper/G-code observation feed a bridge that normalizes platform-native records. G-code from the Mainsail console, the API (JSON body or `?script=`) and WebSocket keeps the code and its numeric values (for example `M104 S450`), so values outside the safe range are classified as T1565. The emulated board sometimes shuts down ("Timer too close"); HoneyPrint then resets it and resumes the interrupted print. A deliberate stop (M112, or the emergency stop in Mainsail or the API) is never resumed. The SSH, Telnet and MQTT consoles control the printer through the same bridge. Their requests carry a per-run secret and are not recorded a second time as web visits. Verification must check temperature/status coherence across Mainsail, Moonraker and simulated execution state. Without a validated MCU backend, validation must report an unsupported capability.
 
 ## 6. Scenario C: Researcher-defined custom honeypot
 
@@ -551,7 +553,9 @@ Managed native OctoPrint is prepared by `./run.sh` from the selected `configs/pl
 ./.venv/bin/python main.py stop --runtime-dir .honeyprint/custom-demo
 ```
 
-The example listens on loopback port 8083 and provides `GET /api/state` and `POST /api/command` with a JSON body such as `{"command":"G1 X10 Y20"}`. It accepts a bounded G-code subset: G0/G1 (XYZ/E/F), G28, G90/G91, M82/M83, M104/M140, M105, M112 and G4. Motion advances at the configured feedrate, heaters follow a deterministic first-order response, and extrusion checks temperature and filament availability. Each accepted command advances one simulated second; G4 also advances its explicit virtual duration. These simplified models are not calibrated printer physics or a Klipper MCU backend.
+The example listens on loopback port 8083. The web interface supports G-code upload and download, file selection, preheat, and print start, pause, resume and cancel. It displays live progress, temperature and sensor state. API clients can read `GET /api/state` or send `POST /api/command` with a JSON body such as `{"command":"G1 X10 Y20"}`.
+
+The built-in printer understands G0/G1 (XYZ/E/F), G4, G28, G90/G91, G92 E, M82/M83, M104/M109, M105, M112, M140/M190, M400, and `SET_PRINT_STATS_INFO` layer fields. Motion advances at the configured feedrate, heaters follow a deterministic first-order response, and extrusion checks temperature and filament availability.
 
 The default custom configuration enables all five manufacturing stages. Submit a data-only job through `POST /api/job`:
 
@@ -560,7 +564,9 @@ curl -H 'Content-Type: application/json' http://127.0.0.1:8083/api/job \
   -d '{"gcode":"G28\nM104 S200\nG4 S90\nG1 X10 Y20 E5"}'
 ```
 
-Intake bounds UTF-8 G-code and computes its SHA-256 identity; preparation preflights a detached printer state; execution applies the simulated commands; post-processing turns off heaters and cools; inspection reports process consistency. Stages must be an ordered prefix beginning with intake. Rejected jobs leave printer state unchanged. Inspection does not measure physical part quality. Each completed stage emits normalized evidence with artifact hash and size. Accepted raw G-code is preserved as a private SHA-256-named artifact under `<runtime-dir>/artifacts/<instance-id>/`; uploads cannot execute Python or shell code. With the default limits the store has no fixed size quota (as on Klipper) and keeps up to 1000 artifacts per instance; explicit `HONEYPRINT_ARTIFACT_*` settings still apply. Duplicate content reuses its existing file. Uploads work whether or not manufacturing stages are enabled, and rejected uploads are recorded with their reason. Integrity checks detect changed content, and reaching a quota rejects new jobs without applying simulated state. Rejected job content is not retained. JSON request bodies are bounded to one MiB; command requests are bounded to 4096 bytes.
+Intake computes the G-code's SHA-256 identity. Preparation checks the file against a copy of the printer state before execution. Post-processing turns off the heaters and cools the simulated printer. Inspection reports simulated process consistency. The built-in printer can execute jobs up to 1 MiB and 10,000 commands. The larger upload limit lets researchers retain files for evidence and download them again.
+
+Browser uploads preserve the original bytes, including non-UTF-8 comments. API clients can send bytes to `POST /api/files` with `Content-Type: application/octet-stream` and a percent-encoded filename in `X-Gcode-Filename`. The default raw upload cap is 512 MiB. Existing JSON upload clients can send text or base64 for files up to 1 MiB. Explicit upload and artifact limits also apply. Stored files and their display names survive restart, duplicate content shares one artifact, and download verifies the SHA-256 digest. The dashboard CSV includes HTTP interactions, browser actions, printer jobs and rejected upload reasons.
 
 Sensor fault injection is currently a Python simulation API (`SensorModel.set_fault`), not an exposed network endpoint. Emergency stop disables motion and heaters; the simulated instance must be restarted to restore power.
 

@@ -200,12 +200,16 @@ class PrinterSimulator:
             return
         self._print_line_budget -= lines_this_tick
 
+        job = self.print_job.current_job
         for _ in range(lines_this_tick):
             line = self.print_job.get_next_gcode_line()
             if line is None:
-                self._emit("print_completed", self.print_job.get_status())
+                if job.state.value == "completed":
+                    self._emit("print_completed", self.print_job.get_status())
                 break
             response = await self._print_command_executor(line)
+            if self.print_job.current_job is not job:
+                break
             self._emit("print_line", {
                 "filename": self.print_job.current_job.filename,
                 "line": self.print_job.current_job.current_line,

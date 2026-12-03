@@ -67,8 +67,17 @@ class PrinterControl:
         self.main_variant = platform == 'octoprint-main'
         self.platform = 'octoprint' if self.main_variant else platform
         self.port = port
+        self.control_token = (Path(runtime_dir) / instance_id / 'control_token'
+                              if platform == 'klipper' and runtime_dir and instance_id else None)
         self.credentials = (Path(runtime_dir) / instance_id / 'credentials.json'
                             if platform == 'octoprint' and runtime_dir and instance_id else None)
+
+    def _internal(self):
+        # Marks the console's own requests so the Klipper bridge does not record them twice.
+        try:
+            return {'X-HoneyPrint-Control': self.control_token.read_text().strip()} if self.control_token else {}
+        except OSError:
+            return {}
 
     def _api_key(self):
         try:
@@ -82,6 +91,7 @@ class PrinterControl:
         headers = {'Content-Type': 'application/json'}
         if self.platform == 'octoprint':
             headers['X-Api-Key'] = self._api_key()
+        headers.update(self._internal())
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)
         try:
             connection.request(method, path, json.dumps(body) if body is not None else None, headers)
@@ -172,6 +182,7 @@ class PrinterControl:
         headers = {'Content-Type': 'multipart/form-data; boundary=' + boundary}
         if self.platform == 'octoprint':
             headers['X-Api-Key'] = self._api_key()
+        headers.update(self._internal())
         path = '/api/files/local' if self.platform == 'octoprint' else '/server/files/upload'
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
         try:
@@ -180,11 +191,15 @@ class PrinterControl:
             payload = response.read(65537)
             if not 200 <= response.status < 300:
                 raise ControlError(f'G-code upload rejected (HTTP {response.status})')
-            if self.main_variant:
-                stored_name = json.loads(payload)['files']['local']['name']
-                if not self._known_filename(stored_name):
-                    raise ControlError('Invalid printer file name')
-                return 'Uploaded ' + stored_name
+            if self.platform == 'octoprint' and payload:
+                try:
+                    uploaded = json.loads(payload)
+                    entry = uploaded.get('file') or uploaded.get('files', {}).get('local', {})
+                    stored_name = entry.get('name')
+                except (ValueError, AttributeError):
+                    stored_name = None
+                if self._known_filename(stored_name):
+                    return 'Uploaded ' + stored_name
             return 'Uploaded ' + name
         except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException) as exc:
             raise ControlError('Printer upload API unavailable') from exc
@@ -234,6 +249,7 @@ class PrinterControl:
         headers = {}
         if self.platform == 'octoprint':
             headers['X-Api-Key'] = self._api_key()
+        headers.update(self._internal())
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=3)
         try:
             connection.request('GET', path, headers=headers)

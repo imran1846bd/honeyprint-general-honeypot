@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import queue
+import hashlib
 import re
 import socket
 import threading
@@ -54,6 +55,13 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
         self._stop.clear()
         self._worker = threading.Thread(target=self._send, name='HoneyPrintAudit', daemon=True)
         self._worker.start()
+        try:
+            # The API hook sees only /api/...; this one sees page loads and unknown paths
+            # (scanners, wordlists) too. Added directly: the app is already serving.
+            from octoprint.server import app
+            app.after_request_funcs.setdefault(None, []).append(self.after_page_request)
+        except Exception:
+            pass
         self._emit('plugin', 'audit.started', 'observe', 'started')
 
     def _emit(self, source, kind, action, outcome, metadata=None):
@@ -127,6 +135,15 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
                 progress = details.get('progress')
                 if type(progress) in (int, float) and 0 <= progress <= 100:
                     metadata['progress'] = progress
+                elif event == 'PrintDone':
+                    metadata['progress'] = 100
+                for field, label in (('size', 'size_bytes'), ('time', 'elapsed_seconds')):
+                    value = details.get(field)
+                    if type(value) in (int, float) and 0 <= value < 1e12:
+                        metadata[label] = value
+                storage = details.get('origin')
+                if isinstance(storage, str):
+                    metadata['storage'] = storage[:40]
                 self._emit('plugin', 'printer.job', actions[event], 'observed', metadata)
 
     def on_print_progress(self, storage, path, progress):
@@ -177,8 +194,68 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
                        or rule == 'frontend')
         if self._flags.get('http') and interactive and rule != '/api/plugin/<string:name>':
             self._emit('api', 'http.request', request.method, 'observed',
-                       {'route': rule[:256], 'status': response.status_code})
+                       self._with_agent({'route': rule[:256], 'status': response.status_code}, request))
+            upload_route = rule.startswith('/api/files/') and '/' not in rule[len('/api/files/'):]
+            if request.method == 'POST' and response.status_code >= 400 and upload_route:
+                reason = {400: 'Invalid upload', 403: 'Upload permission refused',
+                          409: 'File is busy or overwrite was refused', 413: 'Upload exceeds the size limit',
+                          415: 'Unsupported file type'}.get(response.status_code, 'Upload request failed')
+                self._emit('api', 'file.artifact', 'upload', 'rejected',
+                           {'route': rule, 'status': response.status_code, 'reason': reason})
         return response
+
+    PAGES = ('/', '/login', '/login/', '/recovery', '/recovery/')
+
+    def after_page_request(self, response):
+        """Record web page loads, non-GET requests and failed requests outside /api/."""
+        try:
+            from flask import request
+            path = request.path or '/'
+            if not self._flags.get('http') or path.startswith('/api/'):
+                return response
+            status = response.status_code
+            if request.method in ('GET', 'HEAD') and status < 400 and path not in self.PAGES:
+                return response          # page assets (scripts, styles, plugin files)
+            if request.url_rule is not None and status != 404:
+                metadata = {'route': request.url_rule.rule[:256], 'status': status}
+            else:
+                # Unknown paths are kept as a short fingerprint, never the path itself.
+                metadata = {'route': 'other', 'status': status,
+                            'route_fingerprint': hashlib.sha256(path.encode('utf-8', 'replace')).hexdigest()[:12]}
+            self._emit('web', 'http.request', request.method[:16], 'observed', self._with_agent(metadata, request))
+        except Exception:
+            pass
+        return response
+
+    @staticmethod
+    def _with_agent(metadata, request):
+        # The client's self-declared name: a browser or a scanner tool (nmap, nikto, gobuster, ...).
+        agent = request.headers.get('User-Agent')
+        if isinstance(agent, str) and agent:
+            metadata['user_agent'] = re.sub(r'[^\x20-\x7e]', '?', agent)[:160]
+        return metadata
+
+    def gcode_queued(self, comm, phase, cmd, cmd_type, gcode, subcode=None, tags=None, *args, **kwargs):
+        """Record G-code sent through the API (terminal, control buttons, temperature targets).
+
+        Lines streamed from a print file and OctoPrint's own polling are left out. Only the
+        code and its numeric values are kept (e.g. M104 S200), never free text.
+        """
+        try:
+            tags = tags or set()
+            if self._flags.get('gcode') and 'source:api' in tags and isinstance(cmd, str):
+                words = cmd.split(';', 1)[0].split()
+                code = (gcode or (words[0] if words else '')).upper()
+                if re.fullmatch(r'[GMT]\d{1,5}', code or ''):
+                    metadata = {'gcode': code}
+                    for word in words[1:]:
+                        match = re.fullmatch(r'([XYZEFSP])([+-]?\d+(?:\.\d*)?|[+-]?\.\d+)', word, re.I)
+                        if match:
+                            metadata['parameter_' + match.group(1).lower()] = float(match.group(2))
+                    self._emit('api', 'printer.command', 'submit', 'observed', metadata)
+        except Exception:
+            pass
+        return None
 
     def request_hooks(self, *args, **kwargs):
         return [self.after_request]
@@ -219,7 +296,8 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
     def on_api_command(self, command, data):
         if command != 'ui_interaction' or not isinstance(data, dict):
             return
-        if not set(data) <= {'action', 'control', 'page', 'element', 'from', 'filename', 'size_bytes'}:
+        # OctoPrint adds the command name itself to the data.
+        if not set(data) - {'command'} <= {'action', 'control', 'page', 'element', 'from', 'filename', 'size_bytes'}:
             return
         action, control, page = (data.get(key) for key in ('action', 'control', 'page'))
         if (action not in self.UI_ACTIONS or not self._ui_text(control, 120)
@@ -247,6 +325,7 @@ def __plugin_load__():
     __plugin_implementation__ = HoneyPrintAudit()
     __plugin_hooks__ = {
         'octoprint.comm.protocol.gcode.sent': __plugin_implementation__.gcode_sent,
+        'octoprint.comm.protocol.gcode.queuing': __plugin_implementation__.gcode_queued,
         'octoprint.comm.protocol.gcode.received': __plugin_implementation__.gcode_received,
         'octoprint.server.api.after_request': __plugin_implementation__.request_hooks,
     }

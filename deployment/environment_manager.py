@@ -134,8 +134,15 @@ class OctoPrintEnvironment:
                     raise ValueError('Video camera source requires the selected OctoPrint source camera helper')
             else:
                 settings['plugins']['_disabled'].append('classicwebcam')
-            for folder in ('plugins', 'printerProfiles'):
+            for folder in ('plugins', 'printerProfiles', 'uploads'):
                 (self.root / folder).mkdir(exist_ok=True)
+            # Offer the same printable G-code files as Klipper. Only missing files are added;
+            # nothing already in uploads (including files visitors sent) is overwritten.
+            project = Path(__file__).resolve().parents[1]
+            for example in [project / 'examples' / 'klipper_print_demo.gcode', *sorted((project / 'gcode').glob('*.gcode'))]:
+                target = self.root / 'uploads' / example.name
+                if example.is_file() and not target.exists():
+                    shutil.copyfile(example, target)
             config_path = self.root / 'config.yaml'
             config_path.write_text(yaml.safe_dump(settings), encoding='utf-8')
             os.chmod(config_path, 0o600)

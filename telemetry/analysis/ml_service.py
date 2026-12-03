@@ -62,6 +62,7 @@ def load_model(archive):
 class FeatureState:
     def __init__(self):
         self.artifacts = Counter()
+        self.artifact_digest = {}
         self.failures = defaultdict(deque)
         self.denied = defaultdict(deque)
         self.denied_users = defaultdict(deque)
@@ -97,9 +98,14 @@ class FeatureState:
         key = (instance, filename, kind) if isinstance(filename, str) and upload else None
         # Without a filename (e.g. Klipper uploads carry only a content hash) no earlier
         # version can be known, so the upload counts as a first version.
-        prior = self.artifacts[key] if key else (0 if upload else math.nan)
-        if key and event['action'] in ('upload', 'add') and event['outcome'] != 'rejected':
+        digest = metadata.get('sha256') or metadata.get('request_sha256')
+        # Sending the same bytes again replaces nothing: it is not a new version.
+        same = bool(key and digest and self.artifact_digest.get(key) == digest)
+        prior = (0 if same else self.artifacts[key]) if key else (0 if upload else math.nan)
+        if key and not same and event['action'] in ('upload', 'add') and event['outcome'] != 'rejected':
             self.artifacts[key] += 1
+            if digest:
+                self.artifact_digest[key] = digest
         route = str(metadata.get('route', ''))
         family = ('api' if route.startswith('/api/') else
                   'printer' if route.startswith('/printer/') else

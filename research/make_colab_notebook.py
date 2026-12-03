@@ -1,4 +1,4 @@
-"""Write HoneyPrint_ATTACK_Training_v9.ipynb (run: python research/make_colab_notebook.py OUT.ipynb)."""
+"""Write HoneyPrint_ATTACK_Training_v10.ipynb (run: python research/make_colab_notebook.py OUT.ipynb)."""
 
 import json
 import sys
@@ -6,13 +6,13 @@ from pathlib import Path
 
 MD, CODE = 'markdown', 'code'
 CELLS = [
-(MD, """# HoneyPrint ATT&CK Enterprise v9 — classifier training (Google Colab)
+(MD, """# HoneyPrint ATT&CK Enterprise v10 — classifier training (Google Colab)
 
 **Run every cell from top to bottom** (Runtime → Run all works too).
 
-1. When asked, upload **`honeyprint_attack_v9.csv`** and **`attack_taxonomy.csv`** from the `HoneyPrint_ATTACK_Enterprise_v9` folder.
+1. When asked, upload **`honeyprint_attack_v10.csv`** and **`attack_taxonomy.csv`** from the `HoneyPrint_ATTACK_Enterprise_v10` folder.
 2. The notebook compares Logistic Regression and CatBoost on held-out runs and on each held-out platform, picks the better model, and sets the confidence gate.
-3. The last cell downloads **`HoneyPrint_ATTACK_Model_v9.zip`**. Send that ZIP back — it plugs straight into the HoneyPrint dashboard.
+3. The last cell downloads **`HoneyPrint_ATTACK_Model_v10.zip`**. Send that ZIP back — it plugs straight into the HoneyPrint dashboard.
 
 The model predicts a **MITRE ATT&CK Enterprise technique / sub-technique ID** (v20.1) for every interaction. A honeypot has no legitimate users, so routine use also gets its closest technique (status → T1082 System Information Discovery, upload → T1105 Ingress Tool Transfer, print command → T1059 Command and Scripting Interpreter); those rows have `label = routine`. The dashboard shows it under one of the 15 Enterprise tactics as *tactic → technique › sub-technique*, as on attack.mitre.org. The **AM process mapping** is not learned: the dashboard maps every event to a HoneyPrint component and its AM stage from the component reference table, so it stays exact for new event types."""),
 (CODE, """# Same versions as the HoneyPrint project, so the saved model loads on the Mac.
@@ -31,8 +31,8 @@ if IN_COLAB:
     uploaded = files.upload()
     for name, content in uploaded.items():
         (DATA_DIR / name).write_bytes(content)
-for name in ('honeyprint_attack_v9.csv', 'attack_taxonomy.csv'):
-    assert (DATA_DIR / name).is_file(), f'Upload {name} from HoneyPrint_ATTACK_Enterprise_v9'
+for name in ('honeyprint_attack_v10.csv', 'attack_taxonomy.csv'):
+    assert (DATA_DIR / name).is_file(), f'Upload {name} from HoneyPrint_ATTACK_Enterprise_v10'
 print('Data folder:', DATA_DIR, sorted(p.name for p in DATA_DIR.iterdir()))"""),
 (MD, "## Step 2 — Load and inspect"),
 (CODE, """import json
@@ -50,7 +50,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 MIN_CLASS_ROWS = 10
-df = pd.read_csv(DATA_DIR / 'honeyprint_attack_v9.csv', keep_default_na=False, dtype=str)
+df = pd.read_csv(DATA_DIR / 'honeyprint_attack_v10.csv', keep_default_na=False, dtype=str)
 taxonomy = pd.read_csv(DATA_DIR / 'attack_taxonomy.csv', keep_default_na=False, dtype=str)
 data = df[df['split'] != 'review_only'].copy()
 assert data['event_id'].is_unique
@@ -190,7 +190,7 @@ for i in range(len(labels)):
         if matrix[i, j]: ax.text(j, i, matrix[i, j], ha='center', va='center', fontsize=7)
 ax.set_xlabel('Predicted'); ax.set_ylabel('True'); ax.set_title(f'Held-out runs — {SELECTED}')
 plt.tight_layout()
-MODEL_DIR = DATA_DIR / 'HoneyPrint_ATTACK_Model_v9'
+MODEL_DIR = DATA_DIR / 'HoneyPrint_ATTACK_Model_v10'
 MODEL_DIR.mkdir(exist_ok=True)
 fig.savefig(MODEL_DIR / 'confusion_matrix.png', dpi=130)
 plt.show()"""),
@@ -221,7 +221,7 @@ print(explain({'source': 'telnet', 'event_type': 'telnet.command', 'action': 'ex
 print(explain({'source': 'ssh', 'event_type': 'ssh.command', 'action': 'execute', 'outcome': 'observed', 'command': 'cat', 'intent': 'read_shadow'}))"""),
 (CODE, """joblib.dump(final, MODEL_DIR / 'attack_subsection.joblib')
 metadata = {
-    'attack_model': SELECTED, 'dataset_version': 9, 'label_scheme': 'mitre_attack_v20.1', 'features': FEATURES,
+    'attack_model': SELECTED, 'dataset_version': 10, 'label_scheme': 'mitre_attack_v20.1', 'features': FEATURES,
     'categorical': CATEGORICAL, 'numeric': NUMERIC,
     'trained_event_types': sorted(data['event_type'].unique()),
     'section_by_subsection': section_by_subsection, 'attack_review_gate': GATE,
@@ -246,9 +246,9 @@ metrics = {'run_holdout': run_table.to_dict(orient='records'),
 (MODEL_DIR / 'metrics.json').write_text(json.dumps(metrics, indent=2, default=float))
 (MODEL_DIR / 'attack_taxonomy.csv').write_bytes((DATA_DIR / 'attack_taxonomy.csv').read_bytes())
 import shutil
-archive = shutil.make_archive(str(DATA_DIR / 'HoneyPrint_ATTACK_Model_v9'), 'zip', root_dir=MODEL_DIR)
+archive = shutil.make_archive(str(DATA_DIR / 'HoneyPrint_ATTACK_Model_v10'), 'zip', root_dir=MODEL_DIR)
 print('Saved', archive, sorted(p.name for p in MODEL_DIR.iterdir()))"""),
-(MD, "## Step 7 — Download and send back `HoneyPrint_ATTACK_Model_v9.zip`"),
+(MD, "## Step 7 — Download and send back `HoneyPrint_ATTACK_Model_v10.zip`"),
 (CODE, """if IN_COLAB:
     files.download(archive)"""),
 (MD, """### Notes
@@ -279,6 +279,6 @@ def code_cells():
 
 
 if __name__ == '__main__':
-    target = Path(sys.argv[1] if len(sys.argv) > 1 else 'HoneyPrint_ATTACK_Training_v9.ipynb')
+    target = Path(sys.argv[1] if len(sys.argv) > 1 else 'HoneyPrint_ATTACK_Training_v10.ipynb')
     target.write_text(json.dumps(notebook(), indent=1))
     print('Wrote', target)

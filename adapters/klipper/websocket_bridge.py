@@ -28,12 +28,19 @@ RPC_METHODS={
 
 def command_events(script, emit):
     for line in script.splitlines()[:1000]:
-        token=line.split(';',1)[0].strip().split(maxsplit=1)
-        if token:
-            code=token[0].upper()
+        words=line.split(';',1)[0].split()
+        if words:
+            code=words[0].upper()
             code=code if re.fullmatch(r'[GMT][0-9]{1,5}(?:\.[0-9]{1,2})?',code) else 'other'
+            metadata={'gcode':code}
+            if code!='other':
+                # Only the numeric values (e.g. M104 S450), never free text, so a
+                # temperature or move outside the safe range can be recognised.
+                for word in words[1:9]:
+                    match=re.fullmatch(r'([XYZEFSP])([+-]?\d+(?:\.\d*)?|[+-]?\.\d+)',word,re.I)
+                    if match: metadata['parameter_'+match.group(1).lower()]=float(match.group(2))
             emit({'source':'klipper','event_type':'printer.command','action':'submit',
-                  'outcome':'observed','simulation':True,'metadata':{'gcode':code}})
+                  'outcome':'observed','simulation':True,'metadata':metadata})
 
 
 def read_exact(stream,size):

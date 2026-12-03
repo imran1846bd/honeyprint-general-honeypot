@@ -44,8 +44,12 @@ class CustomAPIAdapter(CustomProcessAdapter):
     def _target_path(self, path):
         return self.url.path.rstrip('/') + path
 
+    def _backend_url(self):
+        return self.url
+
     def health(self, instance):
-        if instance is not self or self.server is None or self.failed:
+        if (instance is not self or self.server is None or self.failed
+                or (self.thread is not None and not self.thread.is_alive())):
             return {'ready': False}
         connection = self._connection(2)
         try:

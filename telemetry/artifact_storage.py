@@ -1,4 +1,5 @@
 """Private content-addressed G-code evidence; never import or execute artifacts."""
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -58,15 +59,12 @@ class ArtifactStorage:
         if self.max_file_bytes is not None and length > self.max_file_bytes:
             raise ValueError('Artifact exceeds the configured per-file byte limit')
         with self._lock:
-            files = list(self.root.glob('*.gcode'))
-            if len(files) >= self.max_artifacts or (self.max_bytes is not None and sum(p.lstat().st_size for p in files) + length > self.max_bytes):
-                raise ValueError('Artifact retention limit reached')
             fd, name = tempfile.mkstemp(prefix='.pending-', dir=self.root)
             digest = hashlib.sha256()
             try:
                 # G-code is text, but slicers may write non-UTF-8 comments (e.g. a latin-1 '°').
                 # Only NUL bytes, which never occur in text G-code, are refused.
-                with open(source, 'rb') as input_file, os.fdopen(fd, 'wb') as output:
+                with os.fdopen(fd, 'wb') as output, open(source, 'rb') as input_file:
                     input_file.seek(start)
                     remaining = length
                     while remaining:
@@ -77,24 +75,61 @@ class ArtifactStorage:
                         output.write(chunk)
                         remaining -= len(chunk)
                     output.flush(); os.fsync(output.fileno())
-                destination = self.root / (digest.hexdigest() + '.gcode')
-                if expected_digest is not None and digest.hexdigest() != expected_digest:
+                checksum = digest.hexdigest()
+                destination = self.root / (checksum + '.gcode')
+                if expected_digest is not None and checksum != expected_digest:
                     raise ValueError('G-code checksum mismatch')
-                try: os.link(name, destination)
-                except FileExistsError:
-                    if destination.stat().st_size != length: raise ValueError('Artifact content conflict')
-                return {'sha256': digest.hexdigest(), 'size_bytes': length, 'artifact': destination.name}
+                if not destination.exists() and not destination.is_symlink():
+                    files = list(self.root.glob('*.gcode'))
+                    if len(files) >= self.max_artifacts or (self.max_bytes is not None and
+                            sum(p.lstat().st_size for p in files) + length > self.max_bytes):
+                        raise ValueError('Artifact retention limit reached')
+                    try:
+                        os.link(name, destination)
+                    except FileExistsError:
+                        pass
+                    else:
+                        directory = os.open(self.root, os.O_RDONLY)
+                        try:
+                            os.fsync(directory)
+                        finally:
+                            os.close(directory)
+                        return {'sha256': checksum, 'size_bytes': length, 'artifact': destination.name}
+                with self.open_verified(checksum) as (_, size):
+                    if size != length:
+                        raise ValueError('Artifact content conflict')
+                return {'sha256': checksum, 'size_bytes': length, 'artifact': destination.name}
             finally:
                 Path(name).unlink(missing_ok=True)
 
-    def read(self, digest):
+    @contextmanager
+    def _open(self, digest):
         if not isinstance(digest, str) or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
             raise ValueError('Invalid artifact identity')
         path = self.root / (digest + '.gcode')
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, 'rb') as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode): raise ValueError('Artifact must be a regular file')
-            content = stream.read(None if self.max_file_bytes is None else self.max_file_bytes + 1)
-        if (self.max_file_bytes is not None and len(content) > self.max_file_bytes) or hashlib.sha256(content).hexdigest() != digest:
-            raise ValueError('Artifact integrity check failed')
-        return content
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError('Artifact must be a regular file')
+            if self.max_file_bytes is not None and info.st_size > self.max_file_bytes:
+                raise ValueError('Artifact exceeds the configured per-file byte limit')
+            yield stream, info.st_size
+
+    def read(self, digest, *, max_bytes=None):
+        with self._open(digest) as (stream, size):
+            if max_bytes is not None and size > max_bytes:
+                raise ValueError('Artifact exceeds the read limit')
+            content = stream.read(size + 1)
+            if len(content) != size or hashlib.sha256(content).hexdigest() != digest:
+                raise ValueError('Artifact integrity check failed')
+            return content
+
+    @contextmanager
+    def open_verified(self, digest):
+        """Verify and rewind an artifact for a bounded-memory download."""
+        with self._open(digest) as (stream, size):
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                raise ValueError('Artifact integrity check failed')
+            stream.seek(0)
+            yield stream, size

@@ -1,4 +1,4 @@
-"""Build the HoneyPrint ATT&CK Enterprise dataset (v9): every row labelled with a MITRE ATT&CK ID.
+"""Build the HoneyPrint ATT&CK Enterprise dataset (v10): every row labelled with a MITRE ATT&CK ID.
 
 Every row gets ``mitre_label``: a MITRE ATT&CK technique / sub-technique ID
 (ATT&CK Enterprise v20.1), plus its tactic (section), technique and
@@ -18,11 +18,11 @@ dashboard.taxonomy.activity_technique). Such rows have label = 'routine'.
 
 Example:
     ./.venv/bin/python research/build_attack_dataset.py \
-        --base ~/Desktop/dataset/HoneyPrint_Dataset_v4/training_v4.csv \
-        --output-dir ~/Desktop/dataset/HoneyPrint_ATTACK_Enterprise_v9
+        --base dataset/HoneyPrint_Dataset_v4/training_v4.csv \
+        --output-dir dataset/HoneyPrint_ATTACK_Enterprise_v10
 
 Add newly observed honeypot rows with --observed .honeyprint/datasets/v3/training_v3.csv
-(produced by research/build_dataset_v3.py). --base can be a previous honeyprint_attack_v9.csv.
+(produced by research/build_dataset_v3.py). --base can be a previous honeyprint_attack_v10.csv.
 """
 
 import argparse
@@ -203,7 +203,7 @@ def observed_rows(database, cap):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--base', type=Path, required=True, help='training_v4.csv or a previous honeyprint_attack_v9.csv')
+    parser.add_argument('--base', type=Path, required=True, help='training_v4.csv or a previous honeyprint_attack_v10.csv')
     parser.add_argument('--observed', type=Path, help='training_v3.csv with newly observed rows')
     parser.add_argument('--scenario-db', type=Path, action='append', default=[],
                         help='events.sqlite3 from run_attack_scenarios.sh or run_routine_sessions.sh (repeatable)')
@@ -214,7 +214,7 @@ def main(argv=None):
     parser.add_argument('--observed-cap', type=int, default=40,
                         help='Max rows per distinct kind of observed interaction (default 40)')
     parser.add_argument('--output-dir', type=Path, required=True)
-    parser.add_argument('--summary', type=Path, default=ROOT / '.honeyprint' / 'datasets' / 'v9' / 'dataset_summary.json')
+    parser.add_argument('--summary', type=Path, default=ROOT / '.honeyprint' / 'datasets' / 'v10' / 'dataset_summary.json')
     args = parser.parse_args(argv)
 
     if len(args.scenario_db) != len(args.scenario_labels):
@@ -262,7 +262,7 @@ def main(argv=None):
 
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
-    with (out / 'honeyprint_attack_v9.csv').open('w', newline='') as destination:
+    with (out / 'honeyprint_attack_v10.csv').open('w', newline='') as destination:
         writer = csv.DictWriter(destination, fieldnames=COLUMNS)
         writer.writeheader(); writer.writerows(output)
     write_reference(out / 'attack_taxonomy.csv')

@@ -1,6 +1,8 @@
 """Validate browser action metadata before it enters shared evidence storage."""
 
+import json
 import re
+from io import BytesIO
 from pathlib import Path
 
 
@@ -14,7 +16,8 @@ FIELDS = {'action', 'control', 'page', 'element', 'from', 'filename', 'size_byte
 
 
 def _text(value, limit):
-    return isinstance(value, str) and 1 <= len(value) <= limit and not any(ord(c) < 32 for c in value)
+    return (isinstance(value, str) and 1 <= len(value) <= limit
+            and not any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff for c in value))
 
 
 def _page(value):
@@ -25,7 +28,7 @@ def observation(data):
     if not isinstance(data, dict) or not set(data) <= FIELDS:
         raise ValueError('Invalid UI action')
     action = data.get('action')
-    if action not in ACTIONS:
+    if not isinstance(action, str) or action not in ACTIONS:
         raise ValueError('Invalid UI action')
     if not _text(data.get('control'), 120):
         raise ValueError('Invalid UI control')
@@ -43,7 +46,7 @@ def observation(data):
     if action in FILE_ACTIONS:
         filename = data.get('filename')
         size = data.get('size_bytes')
-        if (not isinstance(filename, str) or not re.fullmatch(r'[^/\\\x00-\x1f]{1,240}', filename)
+        if (not _text(filename, 240) or not re.fullmatch(r'[^/\\\x7f]+', filename)
                 or type(size) is not int or size < 0):
             raise ValueError('Invalid selected file')
         metadata.update(filename=filename, size_bytes=size)
@@ -51,3 +54,15 @@ def observation(data):
         raise ValueError('Unexpected UI fields')
     return {'source': 'webui', 'event_type': 'ui.interaction', 'action': action,
             'outcome': 'observed', 'simulation': True, 'metadata': metadata}
+
+
+def read_observation(request):
+    length = request.content_length()
+    origin = request.headers.get('Origin')
+    host = request.headers.get('Host', '')
+    if (request.headers.get_content_type() != 'application/json' or not 1 <= length <= 4096
+            or (origin and origin not in {f'http://{host}', f'https://{host}'})):
+        raise ValueError('Invalid UI capture request')
+    payload = BytesIO()
+    request.read_body(length, payload)
+    return observation(json.loads(payload.getvalue()))

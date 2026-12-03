@@ -9,7 +9,7 @@
   window.__honeyprintUiCapture = true;
 
   const LIMIT = 120;
-  const clean = value => String(value == null ? '' : value).trim().replace(/\s+/g, ' ').slice(0, LIMIT);
+  const clean = value => String(value == null ? '' : value).replace(/[\x00-\x1f\x7f\s]+/g, ' ').trim().slice(0, LIMIT);
   const where = () => ((location.pathname || '/') + (location.hash || '')).slice(0, 160);
   // Elements a person actually means to press; a click elsewhere is recorded on the area around it.
   const INTERACTIVE = 'button, a, input, select, textarea, label, summary, option, [onclick], ' +
@@ -88,8 +88,9 @@
   const navigated = () => {
     const now = where();
     if (now === current) return;
-    const name = (location.pathname.split('/').filter(Boolean).pop() || location.hash.replace(/^#\/?/, '') || 'home');
-    send({action: 'navigate', control: clean(decodeURIComponent(name)) || 'home', page: now, from: current});
+    let name = location.pathname.split('/').filter(Boolean).pop() || location.hash.replace(/^#\/?/, '') || 'home';
+    try { name = decodeURIComponent(name); } catch { /* Keep the browser's encoded path. */ }
+    send({action: 'navigate', control: clean(name) || 'home', page: now, from: current});
     current = now;
   };
   for (const method of ['pushState', 'replaceState']) {

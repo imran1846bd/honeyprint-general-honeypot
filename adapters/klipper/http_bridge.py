@@ -1,5 +1,6 @@
 """Concurrent loopback Mainsail, native HTTP/upload and live WebSocket bridge."""
 import hashlib
+import hmac
 import json
 from hashlib import sha256
 import mimetypes
@@ -86,7 +87,7 @@ class BridgeServer(QuietHandlingMixin, ThreadingHTTPServer):
             raise AdapterError('Klipper bridge workers did not stop')
 
 
-def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_settings=None,printer_profile=None):
+def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_settings=None,printer_profile=None,control_token=None):
     from core.runtime_settings import resolve_settings
     settings=resolve_settings(common_settings)
     class Handler(BaseHTTPRequestHandler):
@@ -122,7 +123,12 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                 except Exception: pass
             super().send_error(code,message,explain)
         def log_message(self,*args): pass
+        def internal(self):
+            supplied=self.headers.get('X-HoneyPrint-Control') if self.headers else None
+            return bool(control_token and isinstance(supplied,str) and hmac.compare_digest(supplied,control_token))
         def record(self,event):
+            # A console command (already recorded as ssh/telnet/mqtt) is not a second web visit.
+            if event.get('event_type') in ('http.request','printer.command') and self.internal(): return
             try:
                 if emit(event) is False: raise AdapterError('Evidence rejected')
             except Exception:
@@ -263,6 +269,11 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                                     if not valid_gcode_name(filename.rsplit('/',1)[-1] if isinstance(filename,str) else None): raise ValueError()
                                 if path=='/server/database/item' and data.get('namespace') not in ('mainsail','webcams'):
                                     raise ValueError('Protected namespace')
+                        if path=='/printer/gcode/script' and not body and url.query:
+                            # Moonraker also accepts the script in the URL: ?script=M104%20S200
+                            scripts=query.get('script',[])
+                            if len(scripts)!=1: raise ValueError()
+                            command_events(scripts[0],self.record)
                         if path=='/printer/print/start' and url.query:
                             filename=query.get('filename',[''])[0]
                             if not valid_gcode_name(filename.rsplit('/',1)[-1]): raise ValueError()

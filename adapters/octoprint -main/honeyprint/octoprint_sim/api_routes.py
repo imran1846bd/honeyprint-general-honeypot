@@ -19,13 +19,16 @@ Key API groups:
 import time
 import json
 import logging
+import re
 from hashlib import sha256
 from pathlib import Path
+from urllib.parse import quote
 from aiohttp import web
 
 logger = logging.getLogger("honeyprint.api")
 
-ALLOWED_UPLOAD_EXTENSIONS = {".gcode", ".gco", ".g", ".bgcode"}
+ALLOWED_UPLOAD_EXTENSIONS = {".gcode", ".gco", ".g", ".nc", ".bgcode"}
+MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 
 
 def _allowed_upload_extensions_text() -> str:
@@ -33,7 +36,10 @@ def _allowed_upload_extensions_text() -> str:
 
 
 def _is_allowed_upload_filename(filename: str) -> bool:
-    return Path(filename).suffix.lower() in ALLOWED_UPLOAD_EXTENSIONS
+    return (bool(filename) and filename == filename.strip() and not filename.startswith('.')
+            and not re.search(r'[/\\"\x00-\x1f\x7f\ud800-\udfff]', filename)
+            and len(filename.encode('utf-8')) <= 240
+            and Path(filename).suffix.lower() in ALLOWED_UPLOAD_EXTENSIONS)
 
 
 def setup_api_routes(app: web.Application) -> None:
@@ -309,20 +315,17 @@ async def api_printer_sd_cmd(request: web.Request) -> web.Response:
 
 # === Job ===
 
-async def api_job(request: web.Request) -> web.Response:
-    if not _check_auth(request):
-        return web.json_response({"error": "Unauthorized"}, status=403)
-    _log_interaction(request, "job_status")
-    sim = request.app.get("simulator")
-    job = sim.print_job.get_status() if sim else {}
-
-    firmware = request.app.get("firmware")
+def job_snapshot(sim, firmware):
+    status = sim.print_job.get_status() if sim else {}
     selected = firmware.sd.get_selected_file() if firmware else None
-    filename = job.get("filename")
-    if selected and job.get("state") not in {"printing", "paused"}:
-        filename = selected.name
-
-    job_data = {
+    state = status.get("state", "idle")
+    show_run = state not in {"idle"} and (
+        state in {"printing", "paused", "cancelling", "error"}
+        or not selected or selected.name == status.get("filename")
+    )
+    filename = status.get("filename") if show_run else (selected.name if selected else None)
+    stored = firmware.sd.get_file(filename) if firmware and filename else None
+    return {
         "job": {
             "file": {
                 "name": filename,
@@ -330,45 +333,47 @@ async def api_job(request: web.Request) -> web.Response:
                 "path": filename,
                 "type": "machinecode",
                 "typePath": ["machinecode", "gcode"],
-                "origin": "local",
-                "size": None,
-                "date": None,
+                "origin": "local" if filename else None,
+                "size": stored.size if stored else status.get("file_size") if show_run else None,
+                "date": int(stored.upload_time) if stored else None,
             },
-            "estimatedPrintTime": job.get("estimated_remaining", None),
-            "filament": {
-                "tool0": {
-                    "length": job.get("filament_used_mm", 0),
-                    "volume": 0,
-                }
-            },
+            "estimatedPrintTime": status.get("estimated_total") if show_run else None,
+            "filament": {"tool0": {"length": status.get("filament_used_mm", 0) if show_run else 0, "volume": 0}},
         },
         "progress": {
-            "completion": (
-                job.get("progress", 0)
-                if job.get("state") != "idle"
-                else None
-            ),
+            "completion": status.get("progress") if show_run else None,
             "filepos": None,
-            "printTime": (
-                int(job.get("elapsed_time", 0))
-                if job.get("state") != "idle"
-                else None
-            ),
-            "printTimeLeft": (
-                int(job.get("estimated_remaining", 0))
-                if job.get("state") != "idle"
-                else None
-            ),
-            "printTimeLeftOrigin": "estimate",
-            "currentLine": job.get("current_line", 0),
-            "totalLines": job.get("total_lines", 0),
-            "currentCommand": job.get("current_command", ""),
-            "currentLayer": job.get("current_layer", 0),
-            "totalLayers": job.get("total_layers", 0),
+            "printTime": int(status["elapsed_time"]) if show_run else None,
+            "printTimeLeft": int(status["estimated_remaining"]) if show_run else None,
+            "printTimeLeftOrigin": "estimate" if show_run else None,
+            "currentLine": status.get("current_line", 0) if show_run else 0,
+            "totalLines": status.get("total_lines", 0) if show_run else 0,
+            "currentCommand": status.get("current_command", "") if show_run else "",
+            "currentLayer": status.get("current_layer", 0) if show_run else 0,
+            "totalLayers": status.get("total_layers", 0) if show_run else 0,
         },
-        "state": _map_job_state(job.get("state", "idle")),
+        "state": _map_job_state(state),
     }
-    return web.json_response(job_data)
+
+
+async def api_job(request: web.Request) -> web.Response:
+    if not _check_auth(request):
+        return web.json_response({"error": "Unauthorized"}, status=403)
+    _log_interaction(request, "job_status")
+    return web.json_response(job_snapshot(request.app.get("simulator"), request.app.get("firmware")))
+
+
+def start_selected(sim, selected):
+    if selected is None:
+        return web.json_response({"error": "Select a G-code file before starting"}, status=409)
+    if sim.print_job.current_job.state.value in {"printing", "paused"}:
+        return web.json_response({"error": "Finish or cancel the current print first"}, status=409)
+    if selected.name.lower().endswith(".bgcode") or b"\0" in selected.payload():
+        return web.json_response({"error": "The simulator prints text G-code. This file is available for download."},
+                                 status=422)
+    if not sim.start_print_file(selected.name, selected.content):
+        return web.json_response({"error": "The selected file contains no printable G-code"}, status=422)
+    return None
 
 
 async def api_job_command(request: web.Request) -> web.Response:
@@ -376,31 +381,30 @@ async def api_job_command(request: web.Request) -> web.Response:
         return web.json_response({"error": "Unauthorized"}, status=403)
     data = await request.json()
     command = data.get("command", "")
-    _log_interaction(request, "job_command", data)
-
-    sim = request.app.get("simulator")
-    if sim:
-        if command == "start":
-            firmware = request.app.get("firmware")
-            selected = firmware.sd.get_selected_file() if firmware else None
-            if selected is None or not sim.start_print_file(selected.name, selected.content):
-                return web.json_response({"error": "No selected file or printer busy"}, status=409)
-        elif command == "cancel":
-            sim.cancel_print()
-            sim.set_hotend_temp(0)
-            sim.set_bed_temp(0)
-            sim.set_fan_speed(0)
-        elif command == "pause":
-            action = data.get("action", "toggle")
-            if action == "pause":
-                sim.pause_print()
-            elif action == "resume":
-                sim.resume_print()
-            else:
-                if sim.print_job.current_job.state.value == "paused":
-                    sim.resume_print()
-                else:
-                    sim.pause_print()
+    _log_interaction(request, "job_command", {"command": command})
+    sim = request.app["simulator"]
+    if command == "start":
+        firmware = request.app.get("firmware")
+        error = start_selected(sim, firmware.sd.get_selected_file() if firmware else None)
+        if error is not None:
+            return error
+    elif command == "cancel":
+        if not sim.cancel_print():
+            return web.json_response({"error": "There is no active print to cancel"}, status=409)
+        sim.set_hotend_temp(0)
+        sim.set_bed_temp(0)
+        sim.set_fan_speed(0)
+    elif command == "pause" or command == "resume":
+        action = data.get("action", "toggle" if command == "pause" else "resume")
+        if action == "toggle":
+            action = "resume" if sim.print_job.current_job.state.value == "paused" else "pause"
+        if action not in ("pause", "resume"):
+            return web.json_response({"error": "Unknown pause action"}, status=400)
+        changed = sim.resume_print() if action == "resume" else sim.pause_print()
+        if not changed:
+            return web.json_response({"error": f"Cannot {action} the current print"}, status=409)
+    else:
+        return web.json_response({"error": "Unknown job command"}, status=400)
     return web.Response(status=204)
 
 
@@ -434,95 +438,87 @@ async def api_files_list_location(request: web.Request) -> web.Response:
 
 
 async def api_files_upload(request: web.Request) -> web.Response:
-    """Handle file upload - critical attack surface."""
+    """Retain the exact uploaded bytes and report the actual stored file."""
     if not _check_auth(request):
         return web.json_response({"error": "Unauthorized"}, status=403)
 
     location = request.match_info["location"]
-    reader = await request.multipart()
-
     filename = ""
-    content = ""
+    content = bytearray()
     select = False
     print_after = False
 
-    async for part in reader:
-        if part.name == "file":
-            filename = part.filename or "upload.gcode"
-            raw = await part.read()
-            content = raw.decode("utf-8", errors="replace")
-        elif part.name == "select":
-            val = await part.read()
-            select = val.decode().lower() == "true"
-        elif part.name == "print":
-            val = await part.read()
-            print_after = val.decode().lower() == "true"
+    def reject(status, message):
+        details = {"size": len(content), "status": status, "reason": message,
+                   "ip": request.remote or "unknown"}
+        if _is_allowed_upload_filename(filename):
+            details["filename"] = filename
+        callback = request.app.get("log_callback")
+        if callback:
+            callback("file_upload_rejected", details)
+        return web.json_response({"error": message}, status=status)
 
-    if not filename:
-        _log_interaction(request, "file_upload_rejected", {
-            "reason": "missing_file",
-            "location": location,
-        })
-        return web.json_response({"error": "No file was uploaded"}, status=400)
+    try:
+        reader = await request.multipart()
+        async for part in reader:
+            if part.name == "file":
+                if filename:
+                    return reject(400, "Upload one file at a time")
+                filename = part.filename or ""
+                if not _is_allowed_upload_filename(filename):
+                    return reject(400, f"Use a valid filename ending in {_allowed_upload_extensions_text()}")
+                while chunk := await part.read_chunk():
+                    if len(content) + len(chunk) > MAX_UPLOAD_BYTES:
+                        return reject(413, "The file exceeds the 32 MiB upload limit")
+                    content.extend(chunk)
+            elif part.name in {"select", "print"}:
+                raw = await part.read_chunk()
+                enabled = raw.strip().lower() == b"true"
+                if part.name == "select":
+                    select = enabled
+                else:
+                    print_after = enabled
+    except (ValueError, AssertionError):
+        return reject(400, "Invalid file upload request")
 
-    if not _is_allowed_upload_filename(filename):
-        _log_interaction(request, "file_upload_rejected", {
-            "filename": filename,
-            "size": len(content),
-            "location": location,
-            "reason": "unsupported_extension",
-            "allowed": sorted(ALLOWED_UPLOAD_EXTENSIONS),
-        })
-        return web.json_response({
-            "error": (
-                "Unsupported file type. Upload a G-code or BGCODE file "
-                f"({_allowed_upload_extensions_text()})."
-            ),
-            "allowed": sorted(ALLOWED_UPLOAD_EXTENSIONS),
-        }, status=400)
-
-    _log_interaction(request, "file_upload", {
-        "filename": filename,
-        "size": len(content),
-        "location": location,
-        "select": select,
-        "print": print_after,
-        "content_preview": content[:500],
-    })
+    if not filename or not content:
+        return reject(400, "Select a nonempty G-code file")
 
     firmware = request.app.get("firmware")
-    display_name = filename
-    if firmware and filename:
-        uploaded = firmware.sd.upload_file(filename, content)
-        display_name = uploaded.name
-        telemetry = request.app.get("telemetry")
-        if telemetry:
-            telemetry.record_upload({
-                "filename": display_name,
-                "original_filename": filename,
-                "size": len(content),
-                "content_hash": sha256(content.encode()).hexdigest(),
-                "ip": request.remote or "unknown",
-            })
-        if select:
-            firmware.sd.select_file(display_name)
-        if print_after:
-            sim = request.app.get("simulator")
-            if sim:
-                sim.start_print_file(display_name, content)
+    sim = request.app.get("simulator")
+    if not firmware or not sim:
+        return reject(503, "File storage is unavailable")
+    active = sim.print_job.current_job
+    if active.state.value in {"printing", "paused"} and (
+        active.filename.upper() == filename.upper() or select or print_after
+    ):
+        return reject(409, "Finish or cancel the current print before replacing or selecting its file")
 
+    try:
+        uploaded = firmware.sd.upload_file(filename, bytes(content), preserve_name=location == "local")
+    except OSError:
+        logger.exception("Could not persist an uploaded file")
+        return reject(507, "Could not save the file to printer storage")
+
+    telemetry = request.app.get("telemetry")
+    if telemetry:
+        telemetry.record_upload({
+            "filename": uploaded.name,
+            "original_filename": filename,
+            "size": uploaded.size,
+            "content_hash": sha256(uploaded.payload()).hexdigest(),
+            "ip": request.remote or "unknown",
+        })
+    if select or print_after:
+        firmware.sd.select_file(uploaded.name)
+    error = start_selected(sim, uploaded) if print_after else None
+    entry = _format_file_entry({"name": uploaded.name, "size": uploaded.size,
+                                "date": int(uploaded.upload_time)}, location)
     return web.json_response({
-        "files": {
-            "local": {
-                "name": display_name,
-                "display": display_name,
-                "path": display_name,
-                "type": "machinecode",
-                "typePath": ["machinecode", "gcode"],
-                "origin": location,
-            },
-        },
+        "files": {location: entry},
         "done": True,
+        "effectiveSelect": select or print_after,
+        "effectivePrint": print_after and error is None,
     }, status=201)
 
 
@@ -533,10 +529,10 @@ async def api_file_info(request: web.Request) -> web.Response:
     _log_interaction(request, "file_info", {"filename": filename})
     firmware = request.app.get("firmware")
     if firmware:
-        content = firmware.sd.get_file_content(filename)
-        if content is not None:
+        entry = firmware.sd.get_file(filename)
+        if entry is not None:
             return web.json_response(_format_file_entry(
-                {"name": filename, "size": len(content)},
+                {"name": entry.name, "size": entry.size, "date": int(entry.upload_time)},
                 request.match_info["location"]
             ))
     return web.json_response({"error": "Not found"}, status=404)
@@ -564,14 +560,18 @@ async def api_file_command(request: web.Request) -> web.Response:
     if not firmware or not sim:
         return web.Response(status=204)
 
-    content = firmware.sd.get_file_content(filename)
-    if content is None:
+    selected = firmware.sd.get_file(filename)
+    if selected is None:
         return web.json_response({"error": "Not found"}, status=404)
 
     if command == "select":
-        firmware.sd.select_file(filename)
+        if sim.print_job.current_job.state.value in {"printing", "paused"}:
+            return web.json_response({"error": "Finish or cancel the current print before selecting a file"}, status=409)
         if print_after:
-            sim.start_print_file(filename, content)
+            error = start_selected(sim, selected)
+            if error is not None:
+                return error
+        firmware.sd.select_file(selected.name)
     return web.Response(status=204)
 
 
@@ -582,9 +582,10 @@ async def api_file_download(request: web.Request) -> web.Response:
     _log_interaction(request, "file_download", {"filename": filename})
     firmware = request.app.get("firmware")
     if firmware:
-        content = firmware.sd.get_file_content(filename)
-        if content is not None:
-            return web.Response(text=content, content_type="text/plain")
+        entry = firmware.sd.get_file(filename)
+        if entry is not None:
+            content_type = "application/octet-stream" if entry.name.lower().endswith(".bgcode") else "text/plain"
+            return web.Response(body=entry.payload(), content_type=content_type)
     return web.Response(status=404, text="Not found")
 
 
@@ -595,6 +596,11 @@ async def api_file_delete(request: web.Request) -> web.Response:
     _log_interaction(request, "file_delete", {"filename": filename})
     firmware = request.app.get("firmware")
     if firmware:
+        sim = request.app.get("simulator")
+        active = sim.print_job.current_job if sim else None
+        entry = firmware.sd.get_file(filename)
+        if active and entry and active.state.value in {"printing", "paused"} and active.filename == entry.name:
+            return web.json_response({"error": "Finish or cancel the current print before deleting its file"}, status=409)
         firmware.sd.delete_file(filename)
     return web.Response(status=204)
 
@@ -766,6 +772,7 @@ async def api_tracking(request: web.Request) -> web.Response:
 # === Helpers ===
 
 def _format_file_entry(f: dict, origin: str) -> dict:
+    encoded_name = quote(f.get("name", ""), safe='')
     return {
         "name": f.get("name", ""),
         "display": f.get("display", f.get("name", "")),
@@ -774,14 +781,10 @@ def _format_file_entry(f: dict, origin: str) -> dict:
         "typePath": ["machinecode", "gcode"],
         "origin": origin,
         "size": f.get("size", 0),
-        "date": int(time.time()),
-        "gcodeAnalysis": {
-            "estimatedPrintTime": 3600,
-            "filament": {"tool0": {"length": 5000, "volume": 12.5}},
-        },
+        "date": f.get("date"),
         "refs": {
-            "resource": f"/api/files/{origin}/{f.get('name', '')}",
-            "download": f"/downloads/files/{origin}/{f.get('name', '')}",
+            "resource": f"/api/files/{origin}/{encoded_name}",
+            "download": f"/downloads/files/{origin}/{encoded_name}",
         },
     }
 

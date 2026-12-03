@@ -12,7 +12,7 @@ model was not trained on. A single event is an indicator, not proof of intent.
 import math
 
 from dashboard.am_mapping import map_event
-from dashboard.taxonomy import (BENIGN, DEFAULT_ACCOUNTS, GCODE_TECHNIQUE, MQTT_TECHNIQUE,
+from dashboard.taxonomy import (BENIGN, DEFAULT_ACCOUNTS, GCODE_TECHNIQUE, LABELS, MQTT_TECHNIQUE,
                                 activity_technique, lookup, route_family, shell_technique, to_label)
 
 # Default safe envelope; matches the common .env template (220 x 220 x 250 mm,
@@ -256,6 +256,14 @@ def describe_rows(rows):
 ML_FALLBACK = frozenset(('unsupported_event_type', 'low_confidence'))
 
 
+SEVERITY_RANK = {'info': 0, 'low': 1, 'medium': 2, 'high': 3}
+
+
+def _severity(label):
+    entry = LABELS.get(str(label))
+    return entry[1] if entry else ''
+
+
 def merge_prediction(row, section, subsection, confidence, status):
     """Combine a stored ML prediction with the rule verdict for display."""
     rule = row.get('verdict') or describe_event(row['event'])['verdict']
@@ -270,6 +278,12 @@ def merge_prediction(row, section, subsection, confidence, status):
         # (e.g. model T1595, rule T1595.002 from a scanner tool): show the more specific one.
         verdict = dict(rule, basis='rule', status=status,
                        note=f'Sub-technique from rule (model: {label}, {confidence:.2f})')
+    elif (label and status not in ML_FALLBACK
+          and SEVERITY_RANK.get(_severity(rule['label']), 0) > SEVERITY_RANK.get(_severity(label), 0)):
+        # A rule detection (e.g. a temperature outside the safe range) is never shown as
+        # something milder because the model was confident about the routine reading.
+        verdict = dict(rule, basis='rule', status=status,
+                       note=f'More severe rule technique kept (model: {label}, {confidence:.2f})')
     elif status in ML_FALLBACK or not label:
         note = (f'Model confidence {confidence:.2f} below gate; rule used' if status == 'low_confidence'
                 else 'Event type not in model training; rule used')

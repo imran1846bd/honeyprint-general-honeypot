@@ -37,6 +37,16 @@ def revision_matches(version, revision):
     return any(revision.startswith(candidate) for candidate in candidates)
 
 
+def deliberate_stop(reason):
+    """True for a shutdown someone asked for: M112 or an emergency stop from Mainsail/the API.
+
+    Moonraker's /printer/emergency_stop reports "Shutdown due to webhooks request".
+    Such a print is never resumed automatically.
+    """
+    text = str(reason).lower()
+    return 'm112' in text or 'emergency' in text or 'webhooks request' in text
+
+
 class KlipperAdapter(PlatformAdapter):
     platform_id = 'klipper'
 
@@ -93,7 +103,16 @@ class KlipperAdapter(PlatformAdapter):
             raise AdapterError('Klipper adapter has not been prepared')
         self.environment.start(self.profile, plan['config'].get('klipper_settings'))
         try:
-            self.server = create_bridge(self.environment, plan["config"]["services"]["web_port"], lambda event: self.sink(event) if self.sink else None, artifacts=self.artifacts, frontend=self.frontend, common_settings=self.settings, printer_profile=self.profile)
+            # The SSH/Telnet/MQTT consoles drive the printer through this bridge. They send this
+            # secret so their own requests are not recorded a second time as web visits.
+            import secrets
+            control_token = secrets.token_hex(32)
+            token_file = self.runtime_dir / plan["config"]["id"] / 'control_token'
+            token_file.parent.mkdir(parents=True, exist_ok=True)
+            descriptor = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(descriptor, 'w') as handle:
+                handle.write(control_token)
+            self.server = create_bridge(self.environment, plan["config"]["services"]["web_port"], lambda event: self.sink(event) if self.sink else None, artifacts=self.artifacts, frontend=self.frontend, common_settings=self.settings, printer_profile=self.profile, control_token=control_token)
         except Exception:
             self.environment.stop()
             raise AdapterError("Klipper API bridge could not bind") from None
@@ -237,7 +256,7 @@ class KlipperAdapter(PlatformAdapter):
         self._record_state('shutdown', {'klippy_state': state, 'reason': safe_label(str(reason), 240)})
         self.resume = self._print_to_resume(instance, str(reason))
         if (self.resume is None and self.last_resume and now - self.last_resume_at < 180
-                and 'M112' not in str(reason) and self._job_state(instance) in ('standby', 'printing', 'paused', 'error')):
+                and not deliberate_stop(str(reason)) and self._job_state(instance) in ('standby', 'printing', 'paused', 'error')):
             # The board crashed again while the previous resume was reheating or homing:
             # keep the same resume point instead of dropping the print.
             self.resume = self.last_resume
@@ -262,7 +281,7 @@ class KlipperAdapter(PlatformAdapter):
         Only crashes of the emulated MCU are resumed ("Timer too close", "Move queue
         overflow", ...). An M112 emergency stop is a real action and is never resumed.
         """
-        if 'M112' in reason or 'emergency' in reason.lower():
+        if deliberate_stop(reason):
             return None
         try:
             _, _, body = native_request(instance, 'GET',

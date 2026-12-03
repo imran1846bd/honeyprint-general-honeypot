@@ -9,32 +9,49 @@ from copy import deepcopy
 from pathlib import Path
 from dataclasses import dataclass, field
 import base64
-import binascii
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import datetime, timezone
 import hashlib
+from io import BytesIO
 import json
 import math
 from html import escape
+import os
 import re
+from shutil import copyfileobj
+from tempfile import NamedTemporaryFile
 from core.storage_paths import artifact_root
 import queue
 import threading
 import time
 
 from adapters.base_adapter import AdapterError, PlatformAdapter
-from core.quiet_http import QuietThreadingHTTPServer
+from adapters.custom.http import CustomHTTPServer, CustomRequestHandler
 from core.profile_loader import load_profile
 from telemetry.artifact_storage import ArtifactStorage
-from telemetry.ui_capture import SCRIPT, observation
+from telemetry.analysis.evidence import EvidenceReader
+from telemetry.ui_capture import SCRIPT, read_observation
 from core.gcode_files import safe_label, valid_gcode_name
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
+from dashboard.classification import SCANNER_TOOLS, WORDLIST_TOOLS
+from services.command_features import command_features
 from plugins.simulators.printer import PrinterSimulator
 from plugins.manufacturing.pipeline import STAGES, validate_stages, run_job
-from plugins.manufacturing.job_intake import job_intake
+from plugins.manufacturing.job_intake import MAX_JOB_BYTES, job_intake
 from plugins.manufacturing.build_preparation import build_preparation
+from plugins.manufacturing.post_processing import post_processing
+from plugins.manufacturing.inspection import inspection
 
 # With the default (unset) upload limit, accept real slicer files up to this size, like Klipper.
 DEFAULT_UPLOAD_CAP = 536870912
+PAGE = Path(__file__).with_name('lab_ui.html').read_text(encoding='utf-8')
+STATE_READS = ('/api/state', '/api/job', '/api/files', '/api/status')
+JOB_TRANSITIONS = {'pause': (('printing',), 'paused'), 'resume': (('paused',), 'printing'),
+                   'cancel': (('printing', 'paused'), 'cancelled')}
+JOB_ACTIONS = {'select', 'start', *JOB_TRANSITIONS}
+
+
+class RequestRejected(ValueError):
+    """A request rejected with a safe, user-facing explanation."""
 
 
 class UploadRejected(ValueError):
@@ -42,6 +59,10 @@ class UploadRejected(ValueError):
     def __init__(self, reason, filename=None):
         super().__init__(reason)
         self.filename = filename
+
+
+def valid_digest(value):
+    return isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) is not None
 
 
 @dataclass
@@ -54,8 +75,11 @@ class LabHandle:
     lock: object = field(default_factory=threading.RLock, repr=False)
     events: object = field(default_factory=lambda: queue.Queue(maxsize=65536), repr=False)
     stopped: object = field(default_factory=threading.Event, repr=False)
+    observer_done: object = field(default_factory=threading.Event, repr=False)
     server_thread: object = field(default=None, repr=False)
     observer_thread: object = field(default=None, repr=False)
+    simulation_thread: object = field(default=None, repr=False)
+    evidence_lock: object = field(default_factory=threading.Lock, repr=False)
     received: int = 0
     dropped: int = 0
     errors: int = 0
@@ -75,28 +99,88 @@ class LabHandle:
     def position(self):
         return self.simulator.motion.position
 
-    def emit(self, kind, action, outcome, metadata=None):
+    def emit(self, kind, action, outcome, metadata=None, *, source='custom'):
         try:
             # Wait briefly for the collector instead of dropping evidence during bursts.
-            self.events.put({'source': 'custom', 'event_type': kind, 'action': action,
+            self.events.put({'source': source, 'event_type': kind, 'action': action,
+                             'timestamp': datetime.now(timezone.utc).isoformat(),
                              'outcome': outcome, 'simulation': True, 'metadata': metadata or {}}, timeout=2)
         except queue.Full:
-            with self.lock: self.dropped += 1
+            with self.evidence_lock:
+                self.dropped += 1
+
+    def save_files(self, files):
+        root = self.artifacts.root
+        with NamedTemporaryFile(dir=root, delete=False) as pending:
+            path = Path(pending.name)
+            try:
+                pending.write(json.dumps(files).encode('utf-8'))
+                pending.flush()
+                os.fsync(pending.fileno())
+                path.replace(root / '.files.json')
+            finally:
+                path.unlink(missing_ok=True)
+        self.files = files
+        directory = os.open(root, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def printer_state(self):
+        return dict(self.simulator.snapshot(), printer_name=self.profile['name'],
+                    job_state=self.job_state, job_name=self.job_name, job_progress=self.job_progress)
+
+    def job_status(self):
+        return {'state': self.job_state, 'filename': self.job_name,
+                'selected': self.selected, 'progress': self.job_progress}
+
+    def simulate_idle(self):
+        previous = time.monotonic()
+        last_poll = previous
+        last_readings = None
+        while not self.stopped.wait(0.25):
+            now = time.monotonic()
+            elapsed, previous = min(now - previous, 1), now
+            with self.lock:
+                if self.job_state == 'paused':
+                    self.simulator.hotend.step(elapsed)
+                    self.simulator.bed.step(elapsed)
+                elif self.job_state != 'printing':
+                    self.simulator.step(elapsed)
+                if self.job_state != 'printing' and now - last_poll >= 1:
+                    state = self.printer_state()
+                    readings = (round(state['temperature'], 1), round(state['bed_temperature'], 1),
+                                tuple(round(axis, 2) for axis in state['position'].values()))
+                    if readings != last_readings:
+                        self.emit('printer.state', 'poll', 'observed', state)
+                        last_readings = readings
+                    last_poll = now
 
     def run_selected_job(self):
         with self.lock:
             name = self.selected
-            if not name or self.artifacts is None or self.job_state in ('printing','paused'):
-                raise ValueError('No available selected job')
-            content = self.artifacts.read(self.files[name])
-            prepared = build_preparation(job_intake(content, name=name), self.simulator)
+            if not name or self.artifacts is None:
+                raise RequestRejected('Select an uploaded file before starting a print')
+            if self.job_state in ('printing', 'paused'):
+                raise RequestRejected('A print is already active')
+            if not self.simulator.powered:
+                raise RequestRejected('The virtual printer is stopped')
+            try:
+                content = self.artifacts.read(self.files[name], max_bytes=MAX_JOB_BYTES)
+                prepared = build_preparation(job_intake(content, name=name), self.simulator)
+            except ValueError:
+                raise RequestRejected('The file exceeds the job limits or contains unsupported G-code') from None
             commands = prepared['commands']
             self.job_name = name
             self.job_progress = 0.0
             self.job_state = 'printing'
+            self.simulator.print_layers.clear()
             self.job_generation += 1
             generation = self.job_generation
-            self.emit('manufacturing.stage', 'build_preparation', 'completed', {'filename': name})
+            self.emit('printer.job', 'start', 'accepted', {'filename': name})
+            for stage in ('job_intake', 'build_preparation'):
+                self.emit('manufacturing.stage', stage, 'completed', {'filename': name, 'sha256': prepared['sha256']})
 
         def work():
             try:
@@ -110,15 +194,22 @@ class LabHandle:
                             if self.job_state != 'paused':
                                 if not started:
                                     origin = dict(self.simulator.motion.position)
-                                    self.simulator.command(command)
+                                    response = self.simulator.command(command)
                                     distance = math.dist(origin.values(), self.simulator.motion.target.values())
                                     started = True
                                     self.emit('printer.command', 'execute', 'accepted',
-                                              {'filename': name, 'line': index, 'gcode': command})
+                                              {'filename': name, 'line': index, **command_features(command),
+                                               'gcode': response['gcode']},
+                                              source='gcode')
+                                    if not self.simulator.powered:
+                                        self.job_state = 'cancelled'
+                                        self.emit('printer.job', 'cancel', 'observed',
+                                                  dict(self.job_status(), reason='Emergency stop'))
+                                        return
                                 self.simulator.step(0.1)
                                 remaining = math.dist(self.simulator.motion.position.values(),
                                                       self.simulator.motion.target.values())
-                                fraction = 1.0 - remaining / distance if distance else 1.0
+                                fraction = max(0.0, min(1.0, 1.0 - remaining / distance)) if distance else 1.0
                                 self.job_progress = ((index - 1) + fraction) * 100.0 / len(commands)
                                 self.emit('printer.job', 'progress', 'observed',
                                           {'filename': name, 'progress': self.job_progress,
@@ -131,11 +222,21 @@ class LabHandle:
                     if self.stopped.is_set(): return
                 with self.lock:
                     if generation != self.job_generation or self.job_state == 'cancelled': return
+                    self.emit('manufacturing.stage', 'build_execution', 'completed', {'filename': name})
+                    if 'post_processing' in self.stages:
+                        result = post_processing(dict(prepared, stage='build_execution',
+                                                      executed_commands=len(commands)), self.simulator)
+                        self.emit('manufacturing.stage', 'post_processing', 'completed', {'filename': name})
+                        if 'inspection' in self.stages:
+                            checks = inspection(result, self.simulator)['inspection']
+                            outcome = 'completed' if checks['passed'] else 'failed'
+                            self.emit('manufacturing.stage', 'inspection', outcome,
+                                      {'filename': name, 'checks': checks['checks']})
+                    self.job_progress = 100.0
                     self.job_state = 'complete'
                     self.emit('printer.job', 'complete', 'observed',
                               {'filename': name, 'progress': self.job_progress,
                                'position': dict(self.simulator.motion.position)})
-                    self.emit('manufacturing.stage', 'build_execution', 'completed', {'filename': name})
             except (ValueError, OSError, IndexError):
                 with self.lock:
                     if generation != self.job_generation or self.job_state == 'cancelled': return
@@ -183,226 +284,359 @@ class LabAdapter(PlatformAdapter):
                 max_artifacts=settings['artifact_max_files'],
                 max_file_bytes=None if settings['artifact_max_file_bytes'] == 1048576 else settings['artifact_max_file_bytes'])
 
+    def load_files(self, handle, instance_id):
+        if handle.artifacts is None:
+            return
+        root = handle.artifacts.root
+        index = root / '.files.json'
+        if index.exists():
+            files = json.loads(index.read_bytes())
+            if not isinstance(files, dict) or any(not valid_gcode_name(name) or not valid_digest(digest)
+                                                  for name, digest in files.items()):
+                raise AdapterError('Custom file index is invalid')
+            handle.files = files
+            return
+        # Earlier releases kept filenames only in accepted upload evidence.
+        database = self._runtime_dir / self._settings['evidence_db_name']
+        if not database.is_file():
+            return
+        files = {}
+        with EvidenceReader(database, timeout=self._settings['sqlite_busy_timeout_seconds']) as evidence:
+            cursor = 0
+            while rows := evidence.read_events(after_sequence=cursor, limit=1000,
+                                               instance_id=instance_id, event_type='file.artifact'):
+                cursor = rows[-1]['sequence']
+                for row in rows:
+                    event = row['event']
+                    if (event['platform'], event['action'], event['outcome']) != ('custom_lab', 'upload', 'accepted'):
+                        continue
+                    metadata = event.get('metadata', {})
+                    name, digest = metadata.get('filename'), metadata.get('sha256')
+                    if valid_gcode_name(name) and valid_digest(digest) and (root / f'{digest}.gcode').is_file():
+                        files[name] = digest
+        if files:
+            handle.save_files(files)
+
     def launch_or_attach(self, plan):
         if self._profile is None: raise AdapterError('Custom instance is not prepared')
         adapter = self
-        class Handler(BaseHTTPRequestHandler):
-            server_version = 'nginx/1.18.0'; sys_version = ''  # do not announce Python's BaseHTTPServer
-            def setup(self):
-                super().setup(); self.connection.settimeout(2)
-                self.connection_seen = False; self.connection_started = time.monotonic()
-            def handle(self):
-                try: super().handle()
-                finally:
-                    if not self.connection_seen and adapter._handle:
-                        # Port scan or service probe: connected without a usable HTTP request.
-                        raw = getattr(self, 'raw_requestline', b'') or b''
-                        adapter._handle.emit('network.connection', 'connect', 'no_data' if not raw else 'invalid',
-                            {'service': 'http', 'port': self.server.server_port,
-                             'peer': str(self.client_address[0])[:64], 'bytes_received': len(raw),
-                             'duration_ms': int((time.monotonic() - self.connection_started) * 1000)})
-            def agent(self):
-                # The client's self-declared name: browser or scanner tool (nmap, nikto, sqlmap, ...).
-                value = self.headers.get('User-Agent') if self.headers else None
-                return {'user_agent': safe_label(value, 160, path=True)} if value else {}
-            def send_error(self, code, message=None, explain=None):
-                if not self.connection_seen and adapter._handle:
-                    self.connection_seen = True
-                    raw = getattr(self, 'raw_requestline', b'') or b''
-                    adapter._handle.emit('http.request', 'INVALID', 'observed',
-                        {'route': 'malformed', 'status': int(code), 'bytes_received': len(raw),
-                         'peer': str(self.client_address[0])[:64]})
-                super().send_error(code, message, explain)
-            def log_message(self, *args): pass
-            def respond(self, code, data, content_type='application/json'):
-                body = json.dumps(data).encode() if content_type == 'application/json' else data.encode()
-                self.send_response(code); self.send_header('Content-Type', content_type)
+        class Handler(CustomRequestHandler):
+            server_version = 'nginx/1.18.0'
+            sys_version = ''
+
+            def record(self, kind, action, outcome, metadata):
+                # The page polls these routes twice a second; only failed reads are evidence.
+                if (kind == 'http.request' and action in ('GET', 'HEAD') and metadata.get('status', 0) < 400
+                        and metadata.get('route') in STATE_READS
+                        and not any(tool in metadata.get('user_agent', '').lower() for tool in SCANNER_TOOLS + WORDLIST_TOOLS)):
+                    return
+                adapter._handle.emit(kind, action, outcome, metadata)
+
+            def respond(self, code, data=None, content_type='application/json'):
+                body = json.dumps(data).encode() if content_type == 'application/json' else data
+                self.send_response(code)
+                self.send_header('Content-Type', content_type)
                 self.send_header('Content-Length', str(len(body)))
-                self.send_header('X-Content-Type-Options', 'nosniff'); self.end_headers()
-                self.wfile.write(body)
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                if self.command != 'HEAD':
+                    self.wfile.write(body)
+
+            def do_HEAD(self):
+                self.do_GET()
+
             def do_GET(self):
-                self.connection_seen = True
                 h = adapter._handle
-                status = 200 if self.path in ('/', '/api/state', '/api/job', '/api/files', '/honeyprint-interactions.js') or self.path.startswith('/api/files/') else 404
-                if self.path == '/':
-                    page = '''<!doctype html><html><meta charset="utf-8"><title>HoneyPrint Custom Lab</title>
-<h1>''' + escape(h.profile['name']) + '''</h1><p>Custom Printer Lab virtual job and sensor status</p>
-<input id="file" type="file" accept=".gcode"><button onclick="upload()">Upload G-code</button>
-<select id="names"></select><button onclick="job('select')">Select</button>
-<button onclick="job('start')">Start</button><button onclick="job('pause')">Pause</button>
-<button onclick="job('resume')">Resume</button><button onclick="job('cancel')">Cancel</button>
-<button onclick="post('/api/preheat',{}).then(refresh)">Preheat</button>
-<pre id="state"></pre><pre id="message"></pre><script>
-async function post(path,data){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const x=await r.json();if(!r.ok)throw Error(x.error||'Request failed');return x}
-async function upload(){try{const f=document.getElementById('file').files[0];if(!f)throw Error('Choose a G-code file');await post('/api/files',{name:f.name,gcode:await f.text()});document.getElementById('message').textContent='Uploaded '+f.name;await refresh()}catch(e){document.getElementById('message').textContent=e.message}}
-async function job(command){try{const name=document.getElementById('names').value;await post('/api/job',command==='select'?{command,filename:name}:{command});document.getElementById('message').textContent=command+' accepted';await refresh()}catch(e){document.getElementById('message').textContent=e.message}}
-async function refresh(){try{const [s,j,f]=await Promise.all(['/api/state','/api/job','/api/files'].map(p=>fetch(p).then(r=>r.json())));document.getElementById('state').textContent=JSON.stringify({printer:s,job:j},null,2);const e=document.getElementById('names');const keep=e.value;e.replaceChildren(...f.files.map(n=>new Option(n,n)));if(f.files.includes(keep))e.value=keep}catch(e){document.getElementById('message').textContent=e.message}}
-setInterval(refresh,500);refresh();</script><script src="/honeyprint-interactions.js" defer></script></html>'''
-                    self.respond(200, page, 'text/html; charset=utf-8')
-                elif self.path == '/honeyprint-interactions.js':
-                    self.respond(200, SCRIPT.decode('utf-8'), 'text/javascript; charset=utf-8')
-                elif self.path == '/api/state':
-                    with h.lock: self.respond(200, dict(h.simulator.snapshot(),printer_name=h.profile['name'],
-                        job_state=h.job_state,job_name=h.job_name,job_progress=h.job_progress))
-                elif self.path == '/api/job':
-                    with h.lock: self.respond(200, {'state':h.job_state,'filename':h.job_name,
-                                                    'selected':h.selected,'progress':h.job_progress})
-                elif self.path == '/api/files':
-                    with h.lock: self.respond(200, {'files':sorted(h.files)})
-                elif self.path.startswith('/api/files/'):
-                    name=unquote(self.path[len('/api/files/'):])
-                    if not valid_gcode_name(name) or name not in h.files:
-                        status=404;self.respond(404, {'error':'unknown file'})
-                    else:
-                        with h.lock: content=h.artifacts.read(h.files[name])
-                        self.respond(200,content.decode('utf-8','replace'),'text/plain; charset=utf-8')
-                else: self.respond(404, {'error': 'unknown endpoint'})
-                if self.path not in ('/api/state', '/api/job', '/api/files') or status >= 400:
-                    h.emit('http.request', 'GET', 'observed',
-                           {'route': 'root' if self.path == '/' else self.path[:128], 'status': status, **self.agent()})
-            def do_POST(self):
-                self.connection_seen = True
-                h = adapter._handle
-                status = 200
-                upload_bytes = 0; request_digest = None
+                route = self.route
+                if route == '/':
+                    page = PAGE.replace('__PRINTER_NAME__', escape(h.profile['name']))
+                    self.respond(200, page.encode(), 'text/html; charset=utf-8')
+                elif route == '/honeyprint-interactions.js':
+                    self.respond(200, SCRIPT, 'text/javascript; charset=utf-8')
+                elif route == '/favicon.ico':
+                    # Every browser asks for it; a 404 would look like a scan of the printer.
+                    self.send_response(204)
+                    self.send_header('Cache-Control', 'max-age=86400')
+                    self.end_headers()
+                elif route in STATE_READS:
+                    with h.lock:
+                        if route == '/api/state':
+                            data = h.printer_state()
+                        elif route == '/api/job':
+                            data = h.job_status()
+                        elif route == '/api/files':
+                            data = {'files': sorted(h.files)}
+                        else:
+                            data = {'printer': h.printer_state(), 'job': h.job_status(),
+                                    'files': sorted(h.files)}
+                    self.respond(200, data)
+                elif route.startswith('/api/files/'):
+                    self.download(h, unquote(route[len('/api/files/'):]))
+                else:
+                    self.respond(404, {'error': 'Unknown endpoint'})
+
+            def download(self, h, name):
+                with h.lock:
+                    digest = h.files.get(name)
+                if digest is None:
+                    self.respond(404, {'error': 'Unknown file'})
+                    return
                 try:
-                    if self.path == '/honeyprint/interactions':
-                        length = int(self.headers.get('Content-Length', '0'))
-                        origin = self.headers.get('Origin')
-                        if (self.headers.get('Content-Type') != 'application/json' or not 1 <= length <= 1024
-                                or self.headers.get('Transfer-Encoding')
-                                or (origin and origin != 'http://' + self.headers.get('Host', ''))):
-                            raise ValueError()
-                        event = observation(json.loads(self.rfile.read(length)))
-                        h.emit(event['event_type'], event['action'], event['outcome'], event['metadata'])
+                    with h.artifacts.open_verified(digest) as (content, size):
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/plain; charset=utf-8')
+                        self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + quote(name, safe=''))
+                        self.send_header('Content-Length', str(size))
+                        self.send_header('Cache-Control', 'no-store')
+                        self.send_header('X-Content-Type-Options', 'nosniff')
+                        self.end_headers()
+                        if self.command != 'HEAD':
+                            copyfileobj(content, self.wfile, 65536)
+                except (OSError, ValueError):
+                    if self.status is not None:
+                        raise
+                    self.respond(500, {'error': 'Stored file is unavailable'})
+
+            def do_POST(self):
+                h = adapter._handle
+                route = self.route
+                if route not in ('/api/command', '/api/job', '/api/preheat', '/api/files', '/honeyprint/interactions'):
+                    self.respond(404, {'error': 'Unknown endpoint'})
+                    return
+                length = 0
+                upload_name = None
+                request_digest = None
+                evidence = {}
+                action = 'execute'
+                try:
+                    if route == '/honeyprint/interactions':
+                        event = read_observation(self)
+                        h.emit(event['event_type'], event['action'], event['outcome'],
+                               event['metadata'], source=event['source'])
                         self.respond(200, {})
                         return
-                    if self.path not in ('/api/command', '/api/job', '/api/preheat', '/api/files') or self.headers.get('Transfer-Encoding'):
+                    length = self.content_length()
+                    if length < 1:
+                        raise ValueError('Request body is required')
+                    if route == '/api/files':
+                        upload_limit = adapter._settings['upload_max_bytes']
+                        if upload_limit == 1048576:
+                            upload_limit = DEFAULT_UPLOAD_CAP
+                        if h.artifacts is not None and h.artifacts.max_file_bytes is not None:
+                            upload_limit = min(upload_limit, h.artifacts.max_file_bytes)
+                        if self.headers.get_content_type() == 'application/octet-stream':
+                            upload_name = unquote(self.headers.get('X-Gcode-Filename', ''), errors='strict')
+                            if length > upload_limit:
+                                raise OverflowError()
+                            self.validate_upload(h, upload_name)
+                            with NamedTemporaryFile(dir=h.artifacts.root, prefix='.upload-') as content:
+                                self.read_body(length, content, timeout=60)
+                                content.flush()
+                                try:
+                                    artifact = h.artifacts.store_file(content.name, 0, length)
+                                except ValueError as error:
+                                    raise UploadRejected(str(error), upload_name) from None
+                            self.accept_upload(h, upload_name, artifact)
+                            return
+                        # Existing JSON clients send plain text or base64. Keep that path
+                        # bounded in memory; the browser and large uploads use raw bytes.
+                        if length > min(upload_limit, MAX_JOB_BYTES) * 6 + 512:
+                            raise OverflowError()
+                    else:
+                        limit = adapter._settings['upload_max_bytes' if route == '/api/job' else 'request_max_bytes']
+                        if length > limit:
+                            raise OverflowError()
+                    body = BytesIO()
+                    self.read_body(length, body)
+                    if route == '/api/files':
+                        request_digest = hashlib.sha256(body.getbuffer()).hexdigest()
+                    data = json.loads(body.getvalue())
+                    if not isinstance(data, dict):
+                        raise ValueError('Expected a JSON object')
+                    if route == '/api/preheat':
+                        action = 'preheat'
+                        if data:
+                            raise ValueError('Preheat expects an empty JSON object')
+                        response = self.preheat(h)
+                    elif route == '/api/files':
+                        upload_name = data.get('name')
+                        self.validate_upload(h, upload_name)
+                        artifact = self.store_json_upload(h, data, min(upload_limit, MAX_JOB_BYTES))
+                        self.accept_upload(h, upload_name, artifact)
+                        return
+                    elif route == '/api/job':
+                        action = data.get('command', 'submit')
+                        response = self.job(h, data)
+                    else:
+                        evidence = command_features(data.get('command', '')[:4096]) if isinstance(data.get('command'), str) else {}
+                        response = self.command_printer(h, data, evidence)
+                    with h.lock:
+                        h.emit('printer.state', 'update', 'observed', h.printer_state())
+                except (OverflowError, TimeoutError, ValueError, TypeError, RecursionError, OSError) as error:
+                    if self.status is not None:
+                        raise
+                    if isinstance(error, OverflowError):
+                        code, reason = 413, 'Request exceeds the configured limit'
+                    elif isinstance(error, TimeoutError):
+                        code, reason = 408, 'Request body timed out'
+                    elif isinstance(error, OSError):
+                        code, reason = 500, 'Request could not be processed'
+                    elif isinstance(error, (UploadRejected, RequestRejected)):
+                        code, reason = 400, str(error)
+                    else:
+                        code, reason = 400, 'Unsupported or invalid request'
+                    self.reject(h, route, action, code, reason, length, upload_name, request_digest, evidence)
+                    return
+                self.respond(200, response)
+
+            def validate_upload(self, h, name):
+                if not valid_gcode_name(name):
+                    raise UploadRejected('Use a G-code filename ending in .gcode, .gco, .g or .nc', name)
+                if h.artifacts is None:
+                    raise UploadRejected('Evidence storage is unavailable', name)
+
+            def store_json_upload(self, h, data, limit):
+                fields = set(data) - {'name'}
+                try:
+                    if fields == {'gcode_base64'}:
+                        content = base64.b64decode(data['gcode_base64'], validate=True)
+                    elif fields == {'gcode'} and isinstance(data['gcode'], str):
+                        content = data['gcode'].encode()
+                    else:
                         raise ValueError()
-                    length = int(self.headers.get('Content-Length', '0'))
-                    upload_limit = adapter._settings['upload_max_bytes']
-                    upload_cap = DEFAULT_UPLOAD_CAP if upload_limit == 1048576 else upload_limit*2+512
-                    limit = (upload_cap if self.path == '/api/files'
-                             else upload_limit if self.path == '/api/job'
-                             else adapter._settings['request_max_bytes'])
-                    upload_bytes = length
-                    if length > limit: raise OverflowError()
-                    if length < 1: raise ValueError()
-                    if self.path == '/api/files': self.connection.settimeout(60)
-                    body = self.rfile.read(length)
-                    if len(body) != length: raise ValueError()
-                    if self.path == '/api/files': request_digest = hashlib.sha256(body).hexdigest()
-                    data = json.loads(body)
-                    if not isinstance(data, dict): raise ValueError()
-                    if self.path == '/api/preheat':
-                        if data: raise ValueError()
-                        with h.lock:
-                            candidate=deepcopy(h.simulator)
-                            candidate.command(f"M104 S{adapter._settings['preheat_hotend_c']}")
-                            if candidate.heated_bed: candidate.command(f"M140 S{adapter._settings['preheat_bed_c']}")
-                            h.simulator=candidate
-                            response=candidate.snapshot()
-                        self.respond(200,response)
-                        h.emit('printer.command','preheat','accepted')
-                    elif self.path == '/api/files':
-                        name = data.get('name')
-                        if not isinstance(name, str) or not (set(data) == {'name','gcode'} or set(data) == {'name','gcode_base64'}):
-                            raise UploadRejected('Invalid upload request', name)
-                        if not valid_gcode_name(name): raise UploadRejected('Unsupported G-code filename', name)
-                        try:
-                            # gcode_base64 keeps exact bytes (console uploads); gcode is the browser's text.
-                            content = (base64.b64decode(data['gcode_base64'], validate=True) if 'gcode_base64' in data
-                                       else data['gcode'].encode('utf-8'))
-                        except (binascii.Error, TypeError, AttributeError, UnicodeError):
-                            raise UploadRejected('Invalid G-code content', name) from None
-                        if not content: raise UploadRejected('Empty G-code file', name)
-                        if b'\0' in content: raise UploadRejected('Binary content is not G-code text', name)
-                        with h.lock:
-                            if h.artifacts is None: raise UploadRejected('Evidence storage is unavailable', name)
-                            try: artifact=h.artifacts.store(content)
-                            except ValueError as error: raise UploadRejected(str(error), name) from None
-                            h.files[name]=artifact['sha256']
-                        self.respond(200, {'name':name,'size_bytes':len(content)})
-                        h.emit('file.artifact','upload','accepted', {'filename':name, 'sha256':artifact['sha256'],
-                                                                      'size_bytes':len(content),'artifact':artifact['artifact']})
-                    elif self.path == '/api/job' and 'command' in data:
-                        action=data.get('command')
-                        if action=='select':
-                            name=data.get('filename')
-                            if set(data)!={'command','filename'} or not valid_gcode_name(name): raise ValueError()
-                            with h.lock:
-                                if name not in h.files or h.job_state in ('printing','paused'): raise ValueError()
-                                h.selected=name;h.job_state='idle';h.job_progress=0.0
-                        else:
-                            if set(data)!={'command'}: raise ValueError()
-                            if action=='start': h.run_selected_job()
-                            elif action in ('pause','resume','cancel'):
-                                with h.lock:
-                                    expected={'pause':'printing','resume':'paused','cancel':('printing','paused')}
-                                    if h.job_state not in (expected[action] if isinstance(expected[action],tuple) else (expected[action],)): raise ValueError()
-                                    h.job_state={'pause':'paused','resume':'printing','cancel':'cancelled'}[action]
-                                    if action == 'cancel':
-                                        h.job_generation += 1
-                                        h.simulator.motion.target = dict(h.simulator.motion.position)
-                            else: raise ValueError()
-                        self.respond(200, {'command':action,'state':h.job_state,'filename':h.selected})
-                        h.emit('printer.job',action,'accepted',{'filename':h.selected})
-                    elif self.path == '/api/job':
-                        if set(data) != {'gcode'} or not isinstance(data['gcode'], str): raise ValueError()
-                        with h.lock:
-                            if h.job_state in ('printing','paused'): raise ValueError()
-                            content = data['gcode'].encode('utf-8')
-                            if not 1 <= len(content) <= (h.artifacts.max_file_bytes or DEFAULT_UPLOAD_CAP): raise ValueError()
-                            candidate = deepcopy(h.simulator)
-                            result, events = run_job(content, candidate, h.stages)
-                            artifact = h.artifacts.store(content)
-                            h.simulator = candidate
-                        for event in events:
-                            h.emit('manufacturing.stage', event['stage'], event['outcome'],
-                                   artifact)
-                        response = {'simulation': True, 'sha256': result['sha256'], 'stage': result['stage']}
-                        if 'inspection' in result: response['inspection'] = result['inspection']
-                        self.respond(200, response)
+                except (ValueError, TypeError):
+                    raise UploadRejected('Invalid G-code content', data['name']) from None
+                if not content or b'\0' in content:
+                    raise UploadRejected('Select a nonempty G-code text file', data['name'])
+                if len(content) > limit:
+                    raise OverflowError()
+                return h.artifacts.store(content)
+
+            def accept_upload(self, h, name, artifact):
+                with h.lock:
+                    h.save_files({**h.files, name: artifact['sha256']})
+                    h.emit('file.artifact', 'upload', 'accepted', {'filename': name, **artifact})
+                self.respond(200, {'name': name, 'size_bytes': artifact['size_bytes']})
+
+            def reject(self, h, route, action, code, reason, length, name, digest, evidence):
+                if route == '/api/files':
+                    metadata = {'reason': reason, 'status': code, 'request_bytes': length}
+                    if isinstance(name, str):
+                        metadata['filename'] = name if valid_gcode_name(name) else safe_label(name)
+                    if digest:
+                        metadata['request_sha256'] = digest
+                    h.emit('file.artifact', 'upload', 'rejected', metadata)
+                elif route == '/api/job':
+                    action = action if isinstance(action, str) and action in JOB_ACTIONS else 'submit'
+                    h.emit('printer.job', action, 'rejected', {'reason': reason})
+                elif route in ('/api/command', '/api/preheat'):
+                    h.emit('printer.command', action, 'rejected', dict(evidence, reason=reason))
+                self.respond(code, {'error': reason})
+
+            def preheat(self, h):
+                with h.lock:
+                    candidate = deepcopy(h.simulator)
+                    candidate.command(f"M104 S{adapter._settings['preheat_hotend_c']}")
+                    if candidate.heated_bed:
+                        candidate.command(f"M140 S{adapter._settings['preheat_bed_c']}")
+                    h.simulator = candidate
+                    h.emit('printer.command', 'preheat', 'accepted',
+                           {'target_c': candidate.hotend.target, 'bed_target_c': candidate.bed.target})
+                    return candidate.snapshot()
+
+            def job(self, h, data):
+                with h.lock:
+                    if 'command' not in data:
+                        return self.submit_job(h, data)
+                    action = data['command']
+                    if action == 'select':
+                        name = data.get('filename')
+                        if set(data) != {'command', 'filename'} or not valid_gcode_name(name) or name not in h.files:
+                            raise RequestRejected('Choose an uploaded file')
+                        if h.job_state in ('printing', 'paused'):
+                            raise RequestRejected('Finish or cancel the active print before selecting a file')
+                        h.selected = name
+                        h.job_name = None
+                        h.job_state = 'idle'
+                        h.job_progress = 0.0
+                    elif action == 'start' and set(data) == {'command'}:
+                        h.run_selected_job()
+                    elif isinstance(action, str) and action in JOB_TRANSITIONS and set(data) == {'command'}:
+                        expected, new_state = JOB_TRANSITIONS[action]
+                        if h.job_state not in expected:
+                            raise RequestRejected(f'Cannot {action} a job in state {h.job_state}')
+                        h.job_state = new_state
+                        if action == 'cancel':
+                            h.job_generation += 1
+                            h.simulator.motion.target = dict(h.simulator.motion.position)
                     else:
-                        if set(data) != {'command'} or not isinstance(data['command'], str): raise ValueError()
-                        with h.lock:
-                            response = h.simulator.command(data['command'])
-                            h.simulator.step(1.0)
-                        self.respond(200, response)
-                        h.emit('printer.command', 'execute', 'accepted', {'gcode': response['gcode']})
-                    h.emit('printer.state', 'update', 'observed', {'powered': h.simulator.powered})
-                except OverflowError:
-                    status=413; self.close_connection=True
-                    self.respond(413, {'error':'request too large'})
-                    if self.path == '/api/files':
-                        h.emit('file.artifact','upload','rejected',{'reason':'Upload exceeds the configured limit',
-                                                                     'status':413,'request_bytes':upload_bytes})
-                except (ValueError, TypeError, OSError, IndexError) as error:
-                    status = 400
-                    self.respond(400, {'error': 'unsupported or invalid command'})
-                    if self.path == '/api/files':
-                        meta = {'reason': safe_label(str(error) if isinstance(error, UploadRejected)
-                                                     else 'Invalid or unsupported upload data', 160),
-                                'status': 400, 'request_bytes': upload_bytes}
-                        if getattr(error, 'filename', None): meta['filename'] = safe_label(error.filename)
-                        if request_digest: meta['request_sha256'] = request_digest
-                        h.emit('file.artifact','upload','rejected',meta)
-                    else:
-                        h.emit('printer.command', 'execute', 'rejected')
-                h.emit('http.request', 'POST', 'observed', {'route': 'job' if self.path == '/api/job' else 'upload' if self.path == '/api/files' else 'command', 'status': status, **self.agent()})
+                        raise RequestRejected('Unknown job command')
+                    if action != 'start':
+                        h.emit('printer.job', action, 'accepted', dict(h.job_status(), filename=h.selected))
+                    return {'command': action, 'state': h.job_state, 'filename': h.selected}
+
+            def submit_job(self, h, data):
+                if set(data) != {'gcode'} or not isinstance(data['gcode'], str) or h.artifacts is None:
+                    raise RequestRejected('Provide G-code for the job')
+                if h.job_state in ('printing', 'paused'):
+                    raise RequestRejected('A print is already active')
+                content = data['gcode'].encode()
+                candidate = deepcopy(h.simulator)
+                result, events = run_job(content, candidate, h.stages)
+                artifact = h.artifacts.store(content)
+                h.simulator = candidate
+                h.emit('file.artifact', 'submit', 'accepted', artifact)
+                h.emit('printer.job', 'submit', 'accepted', artifact)
+                for event in events:
+                    h.emit('manufacturing.stage', event['stage'], event['outcome'], artifact)
+                response = {'simulation': True, 'sha256': result['sha256'], 'stage': result['stage']}
+                if 'inspection' in result:
+                    response['inspection'] = result['inspection']
+                return response
+
+            def command_printer(self, h, data, evidence):
+                if set(data) != {'command'} or not isinstance(data['command'], str):
+                    raise RequestRejected('Provide one G-code command')
+                with h.lock:
+                    code = evidence.get('gcode')
+                    active = h.job_state in ('printing', 'paused')
+                    if active and code not in ('M105', 'M104', 'M140', 'M112'):
+                        raise RequestRejected('The active print controls motion')
+                    try:
+                        response = h.simulator.command(data['command'])
+                    except ValueError as error:
+                        raise RequestRejected(str(error)) from None
+                    h.emit('printer.command', 'execute', 'accepted', dict(evidence, gcode=response['gcode']))
+                    if active and code == 'M112':
+                        h.job_generation += 1
+                        h.job_state = 'cancelled'
+                        h.emit('printer.job', 'cancel', 'observed', dict(h.job_status(), reason='Emergency stop'))
+                    elif not active:
+                        h.simulator.step(1.0)
+                    return response
         # Threaded, so a large upload does not block the page's live status requests.
-        server = QuietThreadingHTTPServer(('127.0.0.1', plan['config']['services']['web_port']), Handler)
-        handle = LabHandle(server, self._profile, stages=tuple(plan['config'].get('stages', ())), artifacts=self._artifacts)
+        server = CustomHTTPServer(('127.0.0.1', plan['config']['services']['web_port']), Handler)
+        try:
+            handle = LabHandle(server, self._profile, stages=tuple(plan['config'].get('stages', ())),
+                               artifacts=self._artifacts)
+            self.load_files(handle, plan['config']['id'])
+        except Exception:
+            server.server_close()
+            raise
         self._handle = handle
         handle.server_thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.1}, daemon=True)
         handle.server_thread.start()
+        handle.simulation_thread = threading.Thread(target=handle.simulate_idle, daemon=True)
+        handle.simulation_thread.start()
         handle.emit('printer.state', 'start', 'operational')
         return handle
 
     def health(self, handle):
         self._check(handle)
-        with handle.lock:
+        with handle.evidence_lock:
             return {'ready': bool(not handle.stopped.is_set() and handle.server_thread.is_alive()
+                                  and handle.simulation_thread.is_alive()
                                   and handle.observer_thread and handle.observer_thread.is_alive()
                                   and handle.received > 0 and handle.errors == 0 and handle.dropped == 0),
                     'observed': handle.received, 'dropped': handle.dropped, 'errors': handle.errors}
@@ -410,16 +644,16 @@ setInterval(refresh,500);refresh();</script><script src="/honeyprint-interaction
     def observe(self, handle, sink):
         self._check(handle)
         def consume():
-            while not handle.stopped.is_set() or not handle.events.empty():
+            while not handle.observer_done.is_set() or not handle.events.empty():
                 try: event = handle.events.get(timeout=0.1)
                 except queue.Empty: continue
                 try:
                     accepted = sink(event)
-                    with handle.lock:
+                    with handle.evidence_lock:
                         handle.received += 1
                         if accepted is False: handle.dropped += 1
                 except Exception:
-                    with handle.lock: handle.errors += 1
+                    with handle.evidence_lock: handle.errors += 1
                 finally: handle.events.task_done()
         handle.observer_thread = threading.Thread(target=consume, daemon=True)
         handle.observer_thread.start()
@@ -433,16 +667,20 @@ setInterval(refresh,500);refresh();</script><script src="/honeyprint-interaction
         if handle.stopped.is_set(): return
         if handle.server_thread and handle.server_thread.is_alive():
             handle.server.shutdown()
+        handle.stopped.set()
         handle.server.server_close()
         if handle.server_thread and handle.server_thread.ident is not None:
             handle.server_thread.join(timeout=3)
-        handle.stopped.set()
-        if handle.job_worker and handle.job_worker.is_alive():
-            handle.job_worker.join(timeout=3)
+        for worker in (handle.simulation_thread, handle.job_worker):
+            if worker:
+                worker.join()
+        handle.observer_done.set()
         if handle.observer_thread:
             handle.observer_thread.join(timeout=3)
             if handle.observer_thread.is_alive(): raise AdapterError('Custom observer did not stop')
         self._profile = None
+        if handle.dropped or handle.errors:
+            raise AdapterError('Custom evidence was not fully delivered')
 
     def cleanup_prepared(self, plan):
         if self._handle and not self._handle.stopped.is_set(): self.stop(self._handle)

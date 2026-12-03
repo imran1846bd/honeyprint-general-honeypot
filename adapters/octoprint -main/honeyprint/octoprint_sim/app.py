@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from aiohttp import web
 
-from .api_routes import setup_api_routes
+from .api_routes import job_snapshot, setup_api_routes
 from .auth import OctoPrintAuth
 from ..analyst.dashboard import setup_analyst_routes
 
@@ -109,44 +109,23 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
         while not ws_response.closed:
             if sim:
                 temps = sim.get_temperatures()
-                job_status = sim.print_job.get_status()
-                state_text = "Operational"
-                if job_status["state"] == "printing":
-                    state_text = "Printing"
-                elif job_status["state"] == "paused":
-                    state_text = "Paused"
-
+                snapshot = job_snapshot(sim, request.app.get("firmware"))
+                state_text = snapshot["state"]
                 msg = {
                     "current": {
                         "state": {
                             "text": state_text,
                             "flags": {
                                 "operational": True,
-                                "printing": job_status["state"] == "printing",
-                                "paused": job_status["state"] == "paused",
-                                "error": False,
-                                "ready": job_status["state"] == "idle",
+                                "printing": state_text == "Printing",
+                                "paused": state_text == "Paused",
+                                "error": state_text == "Error",
+                                "ready": state_text == "Operational",
                                 "sdReady": True,
                             },
                         },
-                        "job": {
-                            "file": {"name": job_status.get("filename")},
-                            "estimatedPrintTime": job_status.get(
-                                "estimated_remaining"
-                            ),
-                        },
-                        "progress": {
-                            "completion": job_status.get("progress"),
-                            "printTime": int(
-                                job_status.get("elapsed_time", 0)
-                            ),
-                            "printTimeLeft": int(
-                                job_status.get("estimated_remaining", 0)
-                            ),
-                            "currentLine": job_status.get("current_line", 0),
-                            "totalLines": job_status.get("total_lines", 0),
-                            "currentCommand": job_status.get("current_command", ""),
-                        },
+                        "job": snapshot["job"],
+                        "progress": snapshot["progress"],
                         "temps": [{
                             "time": int(time.time()),
                             "tool0": {
@@ -167,7 +146,12 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
                 except Exception:
                     break
 
-            await asyncio.sleep(1)
+            try:
+                message = await ws_response.receive(timeout=1)
+                if message.type in (web.WSMsgType.CLOSE, web.WSMsgType.CLOSED, web.WSMsgType.ERROR):
+                    break
+            except TimeoutError:
+                pass
     except asyncio.CancelledError:
         pass
     finally:

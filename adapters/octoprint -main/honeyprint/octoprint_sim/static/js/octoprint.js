@@ -18,7 +18,7 @@ let lastDisplayedCommand = '';
 let viewedGcodeFile = '';
 let currentPrinterState = 'operational';
 const MAX_HISTORY = 120;
-const ALLOWED_UPLOAD_EXTENSIONS = ['.gcode', '.gco', '.g', '.bgcode'];
+const ALLOWED_UPLOAD_EXTENSIONS = ['.gcode', '.gco', '.g', '.nc', '.bgcode'];
 
 // === Initialization ===
 document.addEventListener('DOMContentLoaded', () => {
@@ -169,9 +169,11 @@ function connectWebSocket() {
 }
 
 let _wsTickCount = 0;
+let lastWsUpdate = 0;
 function handleWsMessage(msg) {
     if (msg.current) {
         updateFromCurrent(msg.current);
+        lastWsUpdate = Date.now();
         // Throttle: only print a temperature line every 5 seconds
         const t = (msg.current.temps || [])[0];
         _wsTickCount++;
@@ -213,7 +215,7 @@ let pollInterval = null;
 function startPolling() {
     if (pollInterval) clearInterval(pollInterval);
     pollInterval = setInterval(async () => {
-        if (!isLoggedIn) return;
+        if (!isLoggedIn || (ws?.readyState === WebSocket.OPEN && Date.now() - lastWsUpdate < 3500)) return;
         try {
             const headers = apiKey ? {'X-Api-Key': apiKey} : {};
 
@@ -304,22 +306,18 @@ function updateJob(job, progress) {
 
     if (fileEl) fileEl.textContent = fileName;
     if (progress) {
-        const comp = progress.completion || 0;
+        const comp = Number.isFinite(progress.completion) ? progress.completion : null;
         const currentLine = progress.currentLine || 0;
         const totalLines = progress.totalLines || 0;
         const currentCommand = progress.currentCommand || '';
-        if (progText) progText.textContent = comp.toFixed(1) + '%';
-        if (progBar) progBar.style.width = comp + '%';
+        if (progText) progText.textContent = comp === null ? '-' : comp.toFixed(1) + '%';
+        if (progBar) progBar.style.width = (comp ?? 0) + '%';
         if (timeEl) timeEl.textContent = formatTime(progress.printTime);
         if (remEl) remEl.textContent = formatTime(progress.printTimeLeft);
-        if (currentLine && totalLines) {
-            lastDisplayedLine = `${currentLine}/${totalLines}`;
-        }
+        lastDisplayedLine = currentLine && totalLines ? `${currentLine}/${totalLines}` : '';
         if (lineEl) lineEl.textContent = lastDisplayedLine || '-';
         highlightExecutingGcodeLine(currentLine);
-        if (currentCommand) {
-            lastDisplayedCommand = currentCommand;
-        }
+        lastDisplayedCommand = currentCommand;
         if (commandEl) commandEl.textContent = lastDisplayedCommand || '-';
         if (currentLine && currentLine !== lastLoggedPrintLine && currentCommand) {
             lastLoggedPrintLine = currentLine;
@@ -574,28 +572,25 @@ function toggleConnection() {
 async function pauseJob() {
     const stateText = (document.getElementById('printer-state').textContent || '').toLowerCase();
     const action = stateText === 'paused' ? 'resume' : 'pause';
-    await fetch('/api/job', {
-        method: 'POST',
-        headers: getHeaders(),
-        body: JSON.stringify({command: 'pause', action: action})
-    });
-    termLog('Job ' + action + ' requested', 'cmd');
-    toast(action === 'pause' ? 'Print paused' : 'Print resumed',
-          action === 'pause' ? 'warning' : 'success', 1800);
+    try {
+        await fileJobRequest('/api/job', 'POST', {command: 'pause', action});
+        termLog('Job ' + action + ' requested', 'cmd');
+        toast(action === 'pause' ? 'Print paused' : 'Print resumed', 'success', 1800);
+    } catch (error) {
+        showFileJobError(error);
+    }
 }
 
 async function cancelJob() {
     if (!confirm('Cancel the current print job?')) return;
-    await fetch('/api/job', {
-        method: 'POST',
-        headers: getHeaders(),
-        body: JSON.stringify({command: 'cancel'})
-    });
-    lastLoggedPrintLine = -1;
-    lastDisplayedLine = '';
-    lastDisplayedCommand = '';
-    termLog('Job cancel requested', 'cmd');
-    toast('Print cancelled', 'error', 1800);
+    try {
+        await fileJobRequest('/api/job', 'POST', {command: 'cancel'});
+        lastLoggedPrintLine = -1;
+        termLog('Job cancel requested', 'cmd');
+        toast('Print cancelled', 'info', 1800);
+    } catch (error) {
+        showFileJobError(error);
+    }
 }
 
 // === Terminal ===
@@ -650,8 +645,10 @@ async function refreshFiles() {
         if (resp.ok) {
             const data = await resp.json();
             renderFiles(data.files || []);
+            return true;
         }
     } catch(e) {}
+    return false;
 }
 
 function renderFiles(files) {
@@ -811,17 +808,15 @@ function highlightGcodeLine(line) {
 }
 
 async function printFile(name) {
-    lastLoggedPrintLine = -1;
-    lastLoggedPrintFile = name;
-    lastDisplayedLine = '';
-    lastDisplayedCommand = '';
-    await fetch('/api/files/local/' + encodeURIComponent(name), {
-        method: 'POST',
-        headers: getHeaders(),
-        body: JSON.stringify({command: 'select', print: true})
-    });
-    termLog('Starting print: ' + name, 'cmd');
-    toast('Starting print: ' + name, 'success', 2000);
+    try {
+        await fileJobRequest('/api/files/local/' + encodeURIComponent(name), 'POST', {command: 'select', print: true});
+        lastLoggedPrintLine = -1;
+        lastLoggedPrintFile = name;
+        termLog('Starting print: ' + name, 'cmd');
+        toast('Starting print: ' + name, 'success', 2000);
+    } catch (error) {
+        showFileJobError(error);
+    }
 }
 
 async function printViewedFile() {
@@ -831,12 +826,29 @@ async function printViewedFile() {
 
 async function deleteFile(name) {
     if (!confirm(`Delete ${name}?`)) return;
-    await fetch('/api/files/local/' + encodeURIComponent(name), {
-        method: 'DELETE',
-        headers: getHeaders()
-    });
-    refreshFiles();
-    toast('Deleted ' + name, 'info', 1600);
+    try {
+        await fileJobRequest('/api/files/local/' + encodeURIComponent(name), 'DELETE');
+        toast(await refreshFiles() ? 'Deleted ' + name : 'File deleted. Refresh the list to see the change.', 'info', 2200);
+    } catch (error) {
+        showFileJobError(error);
+    }
+}
+
+async function checkFileJobResponse(response) {
+    if (response.ok) return response;
+    const data = await response.json().catch(() => ({}));
+    throw Error(typeof data.error === 'string' ? data.error : 'Printer request failed (HTTP ' + response.status + ')');
+}
+
+async function fileJobRequest(path, method, data) {
+    return checkFileJobResponse(await fetch(path, {
+        method, headers: getHeaders(), body: data ? JSON.stringify(data) : undefined,
+    }));
+}
+
+function showFileJobError(error) {
+    termLog(error.message, 'err');
+    toast(error.message, 'error', 3200);
 }
 
 async function uploadFile(input) {
@@ -859,35 +871,29 @@ async function uploadFile(input) {
     formData.append('print', 'false');
 
     toast('Uploading ' + file.name + '...', 'info', 1400);
+    input.disabled = true;
     try {
-        const resp = await fetch('/api/files/local', {
+        const resp = await checkFileJobResponse(await fetch('/api/files/local', {
             method: 'POST',
             headers: apiKey ? {'X-Api-Key': apiKey} : {},
             body: formData
-        });
-        if (resp.ok) {
-            termLog('Uploaded: ' + file.name, 'resp');
-            refreshFiles();
-            toast('Uploaded ' + file.name, 'success', 1800);
-        } else {
-            let message = 'Upload failed';
-            try {
-                const data = await resp.json();
-                if (data.error) message = data.error;
-            } catch(e) {}
-            termLog(message, 'err');
-            toast(message, 'error', 2600);
-        }
+        }));
+        const data = await resp.json();
+        const storedName = data.files?.local?.name || file.name;
+        termLog('Uploaded: ' + storedName, 'resp');
+        if (await refreshFiles()) toast('Uploaded ' + storedName, 'success', 1800);
+        else toast('Upload saved. Refresh the list to see the file.', 'warning', 3200);
     } catch(e) {
-        termLog('Upload failed: ' + e.message, 'err');
-        toast('Upload failed: ' + e.message, 'error', 2400);
+        showFileJobError(Error('Upload failed: ' + e.message));
+    } finally {
+        input.disabled = false;
+        input.value = '';
     }
-    input.value = '';
 }
 
 // === Helpers ===
 function formatTime(seconds) {
-    if (!seconds || seconds <= 0) return '-';
+    if (!Number.isFinite(seconds) || seconds < 0) return '-';
     const h = Math.floor(seconds / 3600);
     const m = Math.floor((seconds % 3600) / 60);
     const s = Math.floor(seconds % 60);

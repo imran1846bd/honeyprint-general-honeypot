@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HoneyPrint Custom Printer Lab</title>
+<style>
+:root { color-scheme: light dark; font: 16px/1.55 system-ui, sans-serif; }
+body { margin: 0; padding: 2rem clamp(1rem, 5vw, 4rem); }
+main { max-width: 52rem; margin: auto; }
+section { border: 1px solid GrayText; border-radius: 0.6rem; margin: 1rem 0; padding: 1rem; }
+h1, h2, p { margin: 0 0 0.5rem; }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0.6rem 0; }
+button, select, input { font: inherit; max-width: 100%; }
+button, select { min-height: 2.4rem; }
+select { width: min(20rem, 100%); }
+progress { width: 100%; }
+pre { overflow: auto; margin: 0.75rem 0 0; }
+</style>
+</head>
+<body>
+<main>
+<h1>__PRINTER_NAME__</h1>
+<p id="connection" role="status">Connecting to virtual printer…</p>
+
+<section>
+<h2>G-code files</h2>
+<form id="upload-form" class="controls">
+  <label for="file">G-code file</label>
+  <input id="file" type="file" accept=".gcode,.gco,.g,.nc" required>
+  <button id="upload" type="submit">Upload G-code</button>
+</form>
+<div class="controls">
+  <label for="names">Stored file</label>
+  <select id="names"></select>
+  <button id="select" type="button">Select for print</button>
+  <a id="download" hidden>Download</a>
+</div>
+</section>
+
+<section>
+<h2>Print job</h2>
+<p id="job">No file selected</p>
+<progress id="progress" aria-label="Print progress" max="100" value="0"></progress>
+<div class="controls">
+  <button type="button" id="start">Start</button>
+  <button type="button" id="pause">Pause</button>
+  <button type="button" id="resume">Resume</button>
+  <button type="button" id="cancel">Cancel</button>
+</div>
+</section>
+
+<section>
+<h2>Printer status</h2>
+<p id="temperature"></p>
+<button type="button" id="preheat">Preheat</button>
+<details>
+  <summary>State and sensors</summary>
+  <pre id="state"></pre>
+</details>
+</section>
+<p id="message" role="status"></p>
+</main>
+<script>
+const element = id => document.getElementById(id);
+const names = element('names');
+const download = element('download');
+let status, pending = false, refreshing = false, generation = 0;
+
+async function request(path, options) {
+  const timeout = options?.body instanceof File ? 65000 : 8000;
+  const signal = typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(timeout) : undefined;
+  const response = await fetch(path, {signal, ...options});
+  const data = await response.json();
+  if (!response.ok) throw Error(data.error || 'Request failed');
+  return data;
+}
+
+function controls() {
+  const printer = status?.printer;
+  const job = status?.job;
+  const active = job?.state === 'printing' || job?.state === 'paused';
+  const offline = pending || !status;
+  element('upload').disabled = offline;
+  element('select').disabled = offline || active || !names.value;
+  element('start').disabled = offline || active || !job?.selected || !printer?.powered;
+  element('pause').disabled = offline || job?.state !== 'printing';
+  element('resume').disabled = offline || job?.state !== 'paused';
+  element('cancel').disabled = offline || !active;
+  element('preheat').disabled = offline || !printer?.powered;
+  download.hidden = !names.value;
+  if (names.value) download.href = '/api/files/' + encodeURIComponent(names.value);
+  else download.removeAttribute('href');
+}
+
+async function refresh() {
+  if (refreshing || pending) return;
+  const started = generation;
+  refreshing = true;
+  try {
+    const data = await request('/api/status', {cache: 'no-store'});
+    if (started !== generation) return;
+    status = data;
+    const {printer, job, files} = status;
+    if (names.options.length !== files.length || files.some((name, i) => names.options[i].value !== name)) {
+      const previous = names.value;
+      names.replaceChildren(...files.map(name => new Option(name, name)));
+      if (files.includes(previous)) names.value = previous;
+      else if (files.includes(job.selected)) names.value = job.selected;
+    }
+    element('connection').textContent = printer.powered ? 'Virtual printer connected' : 'Virtual printer stopped';
+    element('job').textContent = job.filename
+      ? job.filename + ' · ' + job.state + ' · ' + Math.floor(job.progress) + '%'
+      : job.selected ? job.selected + ' · selected' : 'No file selected';
+    element('progress').value = job.progress;
+    element('temperature').textContent = 'Nozzle ' + printer.temperature.toFixed(1) + ' / ' + printer.target_temperature +
+      ' °C · Bed ' + printer.bed_temperature.toFixed(1) + ' / ' + printer.bed_target + ' °C';
+    element('state').textContent = JSON.stringify(printer, null, 2);
+  } catch (error) {
+    if (started !== generation) return;
+    status = null;
+    element('connection').textContent = 'Printer status unavailable';
+  } finally {
+    refreshing = false;
+    controls();
+    if (started !== generation && !pending) refresh();
+  }
+}
+
+async function perform(action, success) {
+  if (pending) return;
+  pending = true;
+  generation++;
+  controls();
+  try {
+    await action();
+    element('message').textContent = success;
+  } catch (error) {
+    element('message').textContent = error.message;
+  } finally {
+    pending = false;
+    await refresh();
+  }
+}
+
+function post(path, data) {
+  return request(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)});
+}
+
+element('upload-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const file = element('file').files[0];
+  if (!file) return;
+  perform(async () => {
+    await request('/api/files', {
+      method: 'POST', headers: {'Content-Type': 'application/octet-stream', 'X-Gcode-Filename': encodeURIComponent(file.name)},
+      body: file
+    });
+    element('file').value = '';
+  }, 'Uploaded ' + file.name);
+});
+names.addEventListener('change', controls);
+element('select').addEventListener('click', () => {
+  const filename = names.value;
+  perform(() => post('/api/job', {command: 'select', filename}), 'Selected ' + filename);
+});
+for (const command of ['start', 'pause', 'resume', 'cancel']) {
+  element(command).addEventListener('click', () => perform(() => post('/api/job', {command}), command + ' accepted'));
+}
+element('preheat').addEventListener('click', () => perform(() => post('/api/preheat', {}), 'Preheat started'));
+controls();
+setInterval(refresh,500);
+refresh();
+</script>
+<script src="/honeyprint-interactions.js" defer></script>
+</body>
+</html>

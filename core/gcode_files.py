@@ -12,15 +12,15 @@ import re
 
 GCODE_EXTENSIONS = ('.gcode', '.gco', '.g', '.nc')
 MAX_NAME_BYTES = 240
-_UNSAFE = re.compile(r'[\x00-\x1f\x7f/\\"]')
-_UNPRINTABLE = re.compile(r'[\x00-\x1f\x7f"\\]')
+_UNSAFE = re.compile(r'[\x00-\x1f\x7f\ud800-\udfff/\\"]')
+_UNPRINTABLE = re.compile(r'[\x00-\x1f\x7f\ud800-\udfff"\\]')
 
 
 def valid_gcode_name(name):
     """True for a plain G-code file name (no directory part)."""
     if not isinstance(name, str) or not name or name != name.strip() or name.startswith('.'):
         return False
-    if len(name.encode('utf-8', 'surrogatepass')) > MAX_NAME_BYTES or _UNSAFE.search(name):
+    if _UNSAFE.search(name) or len(name.encode('utf-8')) > MAX_NAME_BYTES:
         return False
     lower = name.lower()
     return any(lower.endswith(ext) and len(lower) > len(ext) for ext in GCODE_EXTENSIONS)

@@ -54,6 +54,11 @@ class EvidenceReader:
             if not isinstance(event_type, str): raise ValueError('Event type filter must be a string')
             query += " AND json_extract(payload, '$.event_type') = ?"; args.append(event_type)
         if interactions_only:
+            # A request from a scanner tool is shown even when it succeeded (routine GETs are not).
+            from dashboard.classification import SCANNER_TOOLS, WORDLIST_TOOLS
+            tools = SCANNER_TOOLS + WORDLIST_TOOLS
+            scanner = ' OR '.join(["instr(lower(COALESCE(json_extract(payload, '$.metadata.user_agent'),'')), ?) > 0"] * len(tools))
+            args += list(tools)
             query += ''' AND (
                 json_extract(payload, '$.event_type') IN (
                     'ui.interaction','printer.command','network.connection',
@@ -63,7 +68,8 @@ class EvidenceReader:
                     'mqtt.auth','mqtt.subscribe','mqtt.command','mqtt.upload',
                     'file.artifact','printer.job')
                 OR (json_extract(payload, '$.event_type') = 'http.request' AND (
-                    (json_extract(payload, '$.action') IN ('POST','PUT','PATCH','DELETE')
+                    (''' + scanner + ''')
+                    OR (json_extract(payload, '$.action') IN ('POST','PUT','PATCH','DELETE')
                      AND json_extract(payload, '$.metadata.route') != '/honeyprint/interactions')
                     OR (json_extract(payload, '$.metadata.status') >= 400
                         AND COALESCE(json_extract(payload, '$.metadata.route'),'')

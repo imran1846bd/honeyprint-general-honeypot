@@ -9,9 +9,14 @@ This is a key attack surface - adversaries may upload malicious G-code.
 import json
 import os
 import time
+import logging
 from hashlib import sha256
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -22,6 +27,10 @@ class SDFile:
     content: str = ""
     upload_time: float = 0.0
     last_print_time: float = 0.0
+    raw_content: bytes | None = None
+
+    def payload(self) -> bytes:
+        return self.raw_content if self.raw_content is not None else self.content.encode('utf-8')
 
 
 class SDCardSimulation:
@@ -102,6 +111,7 @@ class SDCardSimulation:
                 "name": f.name,
                 "size": f.size,
                 "display": f.name,
+                "date": int(f.upload_time),
             })
         return result
 
@@ -124,29 +134,33 @@ class SDCardSimulation:
                 return existing_key
         return None
 
-    def upload_file(self, filename: str, content: str) -> SDFile:
+    def upload_file(self, filename: str, content: str | bytes, *, preserve_name=False) -> SDFile:
         """Upload a file to the SD card."""
-        display_name = self._display_filename(filename)
+        display_name = filename if preserve_name else self._display_filename(filename)
         key = display_name.upper()
+        raw = content if isinstance(content, bytes) else content.encode('utf-8')
         uploaded = SDFile(
             name=display_name,
-            size=len(content),
-            content=content,
+            size=len(raw),
+            content=raw.decode('utf-8', errors='replace') if isinstance(content, bytes) else content,
             upload_time=time.time(),
+            raw_content=raw,
         )
+        self._persist_upload(filename, uploaded, self._files.get(key))
         self._files[key] = uploaded
-        self._persist_upload(filename, uploaded)
         return uploaded
 
     def delete_file(self, filename: str) -> bool:
         key = self._resolve_key(filename)
         if key:
             stored_name = self._files[key].name
-            del self._files[key]
             if self._storage_dir:
                 (self._storage_dir / "files" / self._safe_name(stored_name)).unlink(
                     missing_ok=True
                 )
+            del self._files[key]
+            if self._selected_file == key:
+                self._selected_file = None
             return True
         return False
 
@@ -200,32 +214,48 @@ class SDCardSimulation:
                 except json.JSONDecodeError:
                     continue
         for path in files_dir.iterdir():
-            if not path.is_file():
+            if path.name.startswith('.') or not path.is_file():
                 continue
-            content = path.read_text(encoding="utf-8", errors="replace")
+            content = path.read_bytes()
             self._files[path.name.upper()] = SDFile(
                 name=path.name,
                 size=len(content),
-                content=content,
+                content=content.decode('utf-8', errors='replace'),
                 upload_time=path.stat().st_mtime,
+                raw_content=content,
             )
 
-    def _persist_upload(self, original_name: str, uploaded: SDFile) -> None:
+    def _persist_upload(self, original_name: str, uploaded: SDFile, previous: SDFile | None) -> None:
         if not self._storage_dir:
             return
         files_dir = self._storage_dir / "files"
         files_dir.mkdir(parents=True, exist_ok=True)
         safe_name = self._safe_name(uploaded.name)
-        (files_dir / safe_name).write_text(uploaded.content, encoding="utf-8")
+        if previous is not None:
+            # Reuse the on-disk name on case-insensitive filesystems as well.
+            uploaded.name = previous.name
+            safe_name = self._safe_name(previous.name)
+        target = files_dir / safe_name
+        raw = uploaded.payload()
+        with NamedTemporaryFile(dir=files_dir, prefix='.upload-', delete=False) as pending:
+            path = Path(pending.name)
+            try:
+                pending.write(raw)
+                pending.flush()
+                os.fsync(pending.fileno())
+                path.replace(target)
+            finally:
+                path.unlink(missing_ok=True)
         history = {
             "original_filename": original_name,
-            "stored_filename": uploaded.name,
+            "stored_filename": safe_name,
             "size": uploaded.size,
-            "content_hash": sha256(uploaded.content.encode()).hexdigest(),
+            "content_hash": sha256(raw).hexdigest(),
             "timestamp": uploaded.upload_time,
         }
         self._upload_history.append(history)
-        with (self._storage_dir / "upload_history.jsonl").open(
-            "a", encoding="utf-8"
-        ) as handle:
-            handle.write(json.dumps(history) + "\n")
+        try:
+            with (self._storage_dir / "upload_history.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(history) + "\n")
+        except OSError:
+            logger.exception('Could not update upload history for the stored file')

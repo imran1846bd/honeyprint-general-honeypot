@@ -7,8 +7,8 @@ Provides the appearance of an active or completed print to adversaries.
 """
 
 import time
-import os
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass
 from enum import Enum
 
 
@@ -82,6 +82,8 @@ class PrintJobSimulation:
         auto_progress: bool = True,
     ) -> bool:
         """Start printing from G-code (uploaded or selected from SD)."""
+        if self.current_job.state in (PrintJobState.PRINTING, PrintJobState.PAUSED):
+            return False
         lines = gcode_content.strip().split("\n")
         gcode_lines = [
             l.strip() for l in lines
@@ -119,7 +121,7 @@ class PrintJobSimulation:
         self._gcode_lines = gcode_lines
         self.current_job = PrintJob(
             filename=filename,
-            file_size=len(gcode_content),
+            file_size=len(gcode_content.encode('utf-8')),
             state=PrintJobState.PRINTING,
             total_lines=len(gcode_lines),
             total_layers=max(total_layers, 1),
@@ -138,25 +140,20 @@ class PrintJobSimulation:
     def _estimate_print_time(content: str, gcode_lines: list[str]) -> float:
         """Best-effort print-time estimate in seconds."""
         # Common slicer comment formats
-        import re
-        patterns = [
-            r";\s*estimated printing time.*?=\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?",
-            r";\s*TIME:\s*(\d+)",  # Cura: total seconds
-            r";\s*total estimated time:\s*(\d+):(\d+):(\d+)",
-        ]
-        for pat in patterns:
-            m = re.search(pat, content, re.IGNORECASE)
-            if not m:
-                continue
-            groups = [g for g in m.groups() if g is not None]
-            if len(groups) == 1:
-                return float(groups[0])
-            if len(groups) == 3:
-                h, mn, s = (int(g or 0) for g in m.groups())
-                return float(h * 3600 + mn * 60 + s)
-            if len(groups) == 2:
-                h, mn = (int(g or 0) for g in groups)
-                return float(h * 3600 + mn * 60)
+        match = re.search(r'^;[ \t]*estimated printing time[^=\n]*=([^\r\n]+)', content, re.I | re.M)
+        if match:
+            units = {'h': 3600, 'm': 60, 's': 1}
+            seconds = sum(int(value) * units[unit.lower()]
+                          for value, unit in re.findall(r'(?<!\d)(\d{1,8})\s*([hms])(?![a-z])', match[1], re.I))
+            if seconds:
+                return float(seconds)
+        match = re.search(r'^;[ \t]*TIME:[ \t]*(\d{1,8})\b', content, re.I | re.M)
+        if match and int(match[1]):
+            return float(match[1])
+        match = re.search(r'^;[ \t]*total estimated time:[ \t]*(\d{1,8}):(\d{1,2}):(\d{1,2})', content, re.I | re.M)
+        if match:
+            hours, minutes, seconds = map(int, match.groups())
+            return float(max(1, hours * 3600 + minutes * 60 + seconds))
         # Fallback: ~10 lines/sec for a believable pace
         return max(60.0, len(gcode_lines) / 10.0)
 
@@ -229,19 +226,9 @@ class PrintJobSimulation:
                                 ),
                             ),
                         )
-                if self.current_job.estimated_total_time > 0:
-                    if self._auto_progress:
-                        self.current_job.estimated_remaining = max(
-                            0,
-                            self.current_job.estimated_total_time
-                            - self.current_job.elapsed_time
-                        )
-                    else:
-                        self.current_job.estimated_remaining = max(
-                            0,
-                            self.current_job.estimated_total_time
-                            * (100.0 - self.current_job.progress) / 100.0
-                        )
+                self.current_job.estimated_remaining = max(
+                    0, self.current_job.estimated_total_time - self.current_job.elapsed_time
+                )
                 # Auto-complete
                 if self.current_job.progress >= 99.9:
                     self._complete_print()
@@ -252,10 +239,16 @@ class PrintJobSimulation:
                 self.current_job.current_line
                 / self.current_job.total_lines * 100.0
             )
+            fraction = self.current_job.progress / 100.0
+            self.current_job.estimated_remaining = self.current_job.estimated_total_time * (1.0 - fraction)
+            self.current_job.current_layer = min(self.current_job.total_layers,
+                                                 int(self.current_job.total_layers * fraction))
 
     def _complete_print(self) -> None:
         self.current_job.state = PrintJobState.COMPLETED
         self.current_job.progress = 100.0
+        self.current_job.estimated_remaining = 0.0
+        self.current_job.current_layer = self.current_job.total_layers
         self._auto_progress = False
         self._archive_job()
 
@@ -276,6 +269,7 @@ class PrintJobSimulation:
         return {
             "state": job.state.value,
             "filename": job.filename,
+            "file_size": job.file_size,
             "progress": round(job.progress, 1),
             "current_line": job.current_line,
             "total_lines": job.total_lines,
@@ -283,6 +277,7 @@ class PrintJobSimulation:
             "current_layer": job.current_layer,
             "total_layers": job.total_layers,
             "elapsed_time": round(job.elapsed_time, 0),
+            "estimated_total": round(job.estimated_total_time, 0),
             "estimated_remaining": round(job.estimated_remaining, 0),
             "filament_used_mm": round(job.filament_used_mm, 1),
         }
