@@ -11,12 +11,14 @@ from dataclasses import dataclass, field
 import base64
 from datetime import datetime, timezone
 import hashlib
+import hmac
 from io import BytesIO
 import json
 import math
 from html import escape
 import os
 import re
+import secrets
 from shutil import copyfileobj
 from tempfile import NamedTemporaryFile
 from core.storage_paths import artifact_root
@@ -255,7 +257,7 @@ class LabAdapter(PlatformAdapter):
     def __init__(self, *, runtime_dir=None, artifact_settings=None):
         from core.runtime_settings import resolve_settings
         self._settings = resolve_settings(artifact_settings)
-        self._profile = self._handle = self._artifacts = None
+        self._profile = self._handle = self._artifacts = self._control_token = None
         self._runtime_dir = Path(runtime_dir) if runtime_dir is not None else None
 
     def capabilities(self):
@@ -324,11 +326,23 @@ class LabAdapter(PlatformAdapter):
             server_version = 'nginx/1.18.0'
             sys_version = ''
 
+            def from_console(self):
+                supplied = self.headers.get('X-HoneyPrint-Control') if self.headers else None
+                token = adapter._control_token
+                return bool(token and isinstance(supplied, str) and hmac.compare_digest(supplied, token))
+
             def record(self, kind, action, outcome, metadata):
-                # The page polls these routes twice a second; only failed reads are evidence.
+                # The SSH/Telnet/MQTT consoles drive the lab with a private token; their own
+                # requests are recorded by the consoles, not as web visits.
+                if kind == 'http.request' and self.from_console():
+                    return
+                # Only the lab page's own background refresh (twice a second) is left out. The same
+                # read from anything else (curl, a script, a scanner) is evidence.
                 if (kind == 'http.request' and action in ('GET', 'HEAD') and metadata.get('status', 0) < 400
                         and metadata.get('route') in STATE_READS
-                        and not any(tool in metadata.get('user_agent', '').lower() for tool in SCANNER_TOOLS + WORDLIST_TOOLS)):
+                        and (self.headers.get('Referer') or '').startswith(f"http://{self.headers.get('Host', '')}/")
+                        and not any(tool in metadata.get('user_agent', '').lower()
+                                    for tool in SCANNER_TOOLS + WORDLIST_TOOLS)):
                     return
                 adapter._handle.emit(kind, action, outcome, metadata)
 
@@ -616,6 +630,13 @@ class LabAdapter(PlatformAdapter):
                         h.simulator.step(1.0)
                     return response
         # Threaded, so a large upload does not block the page's live status requests.
+        self._control_token = secrets.token_hex(32)
+        if self._runtime_dir is not None:
+            token_file = self._runtime_dir / plan['config']['id'] / 'control_token'
+            token_file.parent.mkdir(parents=True, exist_ok=True)
+            descriptor = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(descriptor, 'w') as handle:
+                handle.write(self._control_token)
         server = CustomHTTPServer(('127.0.0.1', plan['config']['services']['web_port']), Handler)
         try:
             handle = LabHandle(server, self._profile, stages=tuple(plan['config'].get('stages', ())),
