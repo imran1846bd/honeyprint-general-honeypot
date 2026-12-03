@@ -1,0 +1,13 @@
+[Unit]
+Description=Enforce Klipper-only host network containment
+Wants=network-online.target
+After=network-online.target nftables.service
+Before=klipper-app.service
+RequiresMountsFor=/data/honeyprint
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/honeyprint-klipper/current
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -m deployment.aws.klipper.host firewall
