@@ -7,6 +7,7 @@ are deliberately omitted. Serial responses are counted, not copied.
 """
 
 from datetime import datetime, timezone
+from html import escape
 import json
 from pathlib import Path
 import queue
@@ -25,6 +26,7 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
                      octoprint.plugin.EventHandlerPlugin,
                      octoprint.plugin.ProgressPlugin,
                      octoprint.plugin.SimpleApiPlugin,
+                     octoprint.plugin.BlueprintPlugin,
                      octoprint.plugin.AssetPlugin):
     def __init__(self):
         self._queue = queue.Queue(maxsize=65536)
@@ -190,11 +192,26 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
     def after_request(self, response):
         from flask import request
         rule = request.url_rule.rule if request.url_rule else 'unmatched'
+        if request.endpoint == 'plugin.honeyprint_audit.record_browser_interaction':
+            return response
         interactive = (request.method != 'GET' or response.status_code >= 400
                        or rule == 'frontend')
         if self._flags.get('http') and interactive and rule != '/api/plugin/<string:name>':
             self._emit('api', 'http.request', request.method, 'observed',
                        self._with_agent({'route': rule[:256], 'status': response.status_code}, request))
+            if request.method == 'POST' and rule == '/api/login':
+                try:
+                    supplied = request.get_json(silent=True)
+                except RecursionError:
+                    supplied = None
+                if not isinstance(supplied, dict):
+                    supplied = request.form
+                if 'user' in supplied and 'pass' in supplied:
+                    self._emit('api', 'auth.login', 'login',
+                               'accepted' if response.status_code == 200 else 'rejected',
+                               {'status': response.status_code})
+            if request.method == 'POST' and rule == '/api/logout' and response.status_code == 200:
+                self._emit('api', 'auth.logout', 'logout', 'accepted', {'status': response.status_code})
             upload_route = rule.startswith('/api/files/') and '/' not in rule[len('/api/files/'):]
             if request.method == 'POST' and response.status_code >= 400 and upload_route:
                 reason = {400: 'Invalid upload', 403: 'Upload permission refused',
@@ -213,6 +230,8 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
             path = request.path or '/'
             if not self._flags.get('http') or path.startswith('/api/'):
                 return response
+            if request.endpoint == 'plugin.honeyprint_audit.record_browser_interaction':
+                return response
             status = response.status_code
             if request.method in ('GET', 'HEAD') and status < 400 and path not in self.PAGES:
                 return response          # page assets (scripts, styles, plugin files)
@@ -223,6 +242,14 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
                 metadata = {'route': 'other', 'status': status,
                             'route_fingerprint': hashlib.sha256(path.encode('utf-8', 'replace')).hexdigest()[:12]}
             self._emit('web', 'http.request', request.method[:16], 'observed', self._with_agent(metadata, request))
+            if (request.method == 'GET' and path in self.PAGES and status == 200
+                    and response.mimetype == 'text/html' and not response.direct_passthrough):
+                from flask import url_for
+                asset = url_for('plugin.honeyprint_audit.static', filename='js/ui_capture.js')
+                endpoint = url_for('plugin.honeyprint_audit.record_browser_interaction')
+                script = (f'<script defer src="{escape(asset, quote=True)}" '
+                          f'data-honeyprint-endpoint="{escape(endpoint, quote=True)}"></script>')
+                response.set_data(response.get_data(as_text=True).replace('</head>', script + '</head>', 1))
         except Exception:
             pass
         return response
@@ -266,8 +293,39 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
     def is_api_adminonly(self):
         return False
 
+    def get_blueprint(self):
+        cached = getattr(self, '_blueprint', None)
+        if cached is not None:
+            return cached
+        blueprint = super().get_blueprint()
+        blueprint.add_url_rule('/interactions', view_func=self.record_browser_interaction, methods=['POST'])
+        return blueprint
+
+    def is_blueprint_protected(self):
+        # This endpoint records the login form before a browser has a session.
+        return False
+
+    def record_browser_interaction(self):
+        from flask import request
+        origin = request.headers.get('Origin')
+        if (request.mimetype != 'application/json' or not 1 <= (request.content_length or 0) <= 4096
+                or (origin and origin not in {f'http://{request.host}', f'https://{request.host}'})):
+            return '', 400
+        try:
+            data = request.get_json(silent=True)
+        except RecursionError:
+            return '', 400
+        page = data.get('page') if isinstance(data, dict) else None
+        if not isinstance(page, str):
+            return '', 400
+        if not page.rstrip('/').endswith('/login'):
+            from octoprint.access.permissions import Permissions
+            if not Permissions.STATUS.can():
+                return '', 403
+        return ('', 204) if self._record_ui(data) else ('', 400)
+
     def get_assets(self):
-        return {'js': ['js/controls.js', 'js/ui_capture.js']}
+        return {'js': ['js/controls.js']}
 
     def get_asset_folder(self):
         return str(Path(__file__).parent / 'static')
@@ -291,29 +349,42 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
 
     @staticmethod
     def _ui_text(value, limit):
-        return isinstance(value, str) and 1 <= len(value) <= limit and not any(ord(c) < 32 for c in value)
+        return (isinstance(value, str) and 1 <= len(value) <= limit
+                and not any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff for c in value))
 
     def on_api_command(self, command, data):
         if command != 'ui_interaction' or not isinstance(data, dict):
             return
         # OctoPrint adds the command name itself to the data.
-        if not set(data) - {'command'} <= {'action', 'control', 'page', 'element', 'from', 'filename', 'size_bytes'}:
-            return
+        self._record_ui({key: value for key, value in data.items() if key != 'command'})
+
+    def _record_ui(self, data):
+        if not set(data) <= {'action', 'control', 'page', 'element', 'from', 'filename', 'size_bytes'}:
+            return False
         action, control, page = (data.get(key) for key in ('action', 'control', 'page'))
-        if (action not in self.UI_ACTIONS or not self._ui_text(control, 120)
+        if (not isinstance(action, str) or action not in self.UI_ACTIONS or not self._ui_text(control, 120)
                 or not self._ui_text(page, 160) or not page.startswith('/')):
-            return
+            return False
         metadata = {'control': control, 'page': page}
-        if self._ui_text(data.get('element'), 40):
+        if 'element' in data:
+            if not self._ui_text(data['element'], 40):
+                return False
             metadata['element'] = data['element']
-        if action == 'navigate' and self._ui_text(data.get('from'), 160) and data['from'].startswith('/'):
+        if 'from' in data:
+            if action != 'navigate' or not self._ui_text(data['from'], 160) or not data['from'].startswith('/'):
+                return False
             metadata['from'] = data['from']
         if action in ('file_select', 'file_drop'):
             filename, size = data.get('filename'), data.get('size_bytes')
-            if not self._ui_text(filename, 240) or type(size) is not int or size < 0:
-                return
-            metadata.update(filename=filename.rsplit('/', 1)[-1], size_bytes=size)
-        self._emit('webui', 'ui.interaction', action, 'observed', metadata)
+            if (not self._ui_text(filename, 240) or any(char in filename for char in '/\\\x7f')
+                    or type(size) is not int or size < 0):
+                return False
+            metadata.update(filename=filename, size_bytes=size)
+        elif set(data) & {'filename', 'size_bytes'}:
+            return False
+        if self._flags.get('http'):
+            self._emit('webui', 'ui.interaction', action, 'observed', metadata)
+        return True
 
 
 __plugin_name__ = 'HoneyPrint Audit'
