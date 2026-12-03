@@ -117,7 +117,8 @@ class KlipperAdapter(PlatformAdapter):
             descriptor = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(descriptor, 'w') as handle:
                 handle.write(control_token)
-            self.server = create_bridge(self.environment, plan["config"]["services"]["web_port"], lambda event: self.sink(event) if self.sink else None, artifacts=self.artifacts, frontend=self.frontend, common_settings=self.settings, printer_profile=self.profile, control_token=control_token)
+            self.server = create_bridge(self.environment, plan["config"]["services"]["web_port"], lambda event: self.sink(event) if self.sink else None, artifacts=self.artifacts, frontend=self.frontend, common_settings=self.settings, printer_profile=self.profile, control_token=control_token,
+                                        host=os.environ.get('HONEYPRINT_KLIPPER_WEB_HOST', '127.0.0.1'))
         except Exception:
             self.environment.stop()
             raise AdapterError("Klipper API bridge could not bind") from None
