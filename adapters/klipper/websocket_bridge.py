@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import math
 import re
 from core.gcode_files import safe_label, valid_directory, valid_gcode_name
 import select
@@ -10,6 +11,7 @@ import threading
 from adapters.klipper.native_transport import websocket
 
 MAX_MESSAGE=1048576
+MAX_BATCH=100  # Mainsail groups up to 100 file metadata lookups.
 RPC_METHODS={
  'server.connection.identify','server.info','server.config','server.gcode_store','server.temperature_store',
  'server.database.list','server.database.get_item','server.database.post_item','server.database.delete_item',
@@ -38,7 +40,10 @@ def command_events(script, emit):
                 # temperature or move outside the safe range can be recognised.
                 for word in words[1:9]:
                     match=re.fullmatch(r'([XYZEFSP])([+-]?\d+(?:\.\d*)?|[+-]?\.\d+)',word,re.I)
-                    if match: metadata['parameter_'+match.group(1).lower()]=float(match.group(2))
+                    if match:
+                        value = float(match.group(2))
+                        if math.isfinite(value):
+                            metadata['parameter_'+match.group(1).lower()] = value
             emit({'source':'klipper','event_type':'printer.command','action':'submit',
                   'outcome':'observed','simulation':True,'metadata':metadata})
 
@@ -88,12 +93,19 @@ def rpc_files(params):
 
 
 def validate_rpc(message):
-    data=json.loads(message)
-    if not isinstance(data,dict) or data.get('jsonrpc')!='2.0' or data.get('method') not in RPC_METHODS:
+    return validate_rpc_item(json.loads(message))
+
+
+def validate_rpc_item(data):
+    if not isinstance(data, dict) or data.get('jsonrpc') != '2.0' or not isinstance(data.get('method'), str):
+        raise ValueError('Invalid JSON-RPC request')
+    if data['method'] not in RPC_METHODS:
         raise ValueError('Unsupported RPC')
     params=data.get('params',{})
     if not isinstance(params,dict): raise ValueError('Invalid parameters')
     method=data['method']
+    if method == 'printer.gcode.script' and not isinstance(params.get('script'), str):
+        raise ValueError('Invalid printer command script')
     if method=='printer.print.start':
         filename=params.get('filename','')
         folder,_,name=filename.rpartition('/') if isinstance(filename,str) else ('','',None)
@@ -106,6 +118,56 @@ def validate_rpc(message):
     if method.startswith('server.database.') and method not in ('server.database.list','server.database.get_item'):
         if params.get('namespace') not in ('mainsail','webcams'): raise ValueError('Protected database namespace')
     return data
+
+
+def check_message(message, emit):
+    """Validate all members before forwarding a Moonraker JSON-RPC batch."""
+    try:
+        payload = json.loads(message)
+        if isinstance(payload, list) and not 1 <= len(payload) <= MAX_BATCH:
+            raise ValueError('Invalid JSON-RPC batch size')
+    except (ValueError, RecursionError):
+        emit({'source': 'klipper', 'event_type': 'api.request', 'action': 'rpc', 'outcome': 'rejected',
+              'simulation': True, 'metadata': {'reason': 'Invalid JSON-RPC message', 'protocol_error': True}})
+        return {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32600, 'message': 'Invalid JSON-RPC message'}}
+
+    batch = isinstance(payload, list)
+    requests = payload if batch else [payload]
+    errors = []
+    for rpc in requests:
+        try:
+            validate_rpc_item(rpc)
+        except ValueError as error:
+            errors.append(str(error))
+        else:
+            errors.append(None)
+    rejected = any(errors)
+    responses = []
+    for rpc, error in zip(requests, errors):
+        item = rpc if isinstance(rpc, dict) else {}
+        method = item.get('method')
+        params = item.get('params')
+        metadata = rpc_files(params)
+        if isinstance(method, str):
+            metadata['method'] = safe_label(method, 96)
+        if batch:
+            metadata['batch_size'] = len(requests)
+        if rejected:
+            reason = error or 'Batch contains a refused request'
+            metadata['reason'] = reason
+            if not isinstance(method, str) or error == 'Invalid JSON-RPC request' or not error:
+                metadata['protocol_error'] = True
+            ident = item.get('id')
+            responses.append({'jsonrpc': '2.0', 'id': ident if type(ident) in (str, int) else None,
+                              'error': {'code': -32601 if error == 'Unsupported RPC' else -32600,
+                                        'message': reason}})
+        emit({'source': 'klipper', 'event_type': 'api.request', 'action': 'rpc',
+              'outcome': 'rejected' if rejected else 'observed', 'simulation': True, 'metadata': metadata})
+        if not rejected and method == 'printer.gcode.script':
+            command_events(params['script'], emit)
+    if rejected:
+        return responses if batch else responses[0]
+    return None
 
 
 def serve(handler,environment,emit,stopping):
@@ -160,28 +222,11 @@ def serve(handler,environment,emit,stopping):
             if len(fragmented)>MAX_MESSAGE: raise ValueError('Message limit')
             if not final: continue
             in_fragment=False;message=fragmented.decode('utf-8')
-            try: rpc=validate_rpc(message)
-            except ValueError as error:
-                response={'jsonrpc':'2.0','error':{'code':-32601,'message':'Unsupported or invalid method'}}
-                candidate=None
-                try:
-                    candidate=json.loads(message)
-                    if isinstance(candidate,dict) and 'id' in candidate: response['id']=candidate['id']
-                except ValueError: pass
-                # Refused calls (e.g. machine.reboot, printing ../printer.cfg) are evidence too.
-                method=candidate.get('method') if isinstance(candidate,dict) else None
-                emit({'source':'klipper','event_type':'api.request','action':'rpc','outcome':'rejected',
-                      'simulation':True,'metadata':{'method':safe_label(method,96) if isinstance(method,str) else '[invalid]',
-                                                    'reason':safe_label(str(error),120),
-                                                    **rpc_files(candidate.get('params') if isinstance(candidate,dict) else None)}})
-                write_frame(handler.connection,lock,1,json.dumps(response).encode());continue
-            emit({'source':'klipper','event_type':'api.request','action':'rpc','outcome':'observed',
-                  'simulation':True,'metadata':{'method':rpc['method'],**rpc_files(rpc.get('params'))}})
-            if rpc['method']=='printer.gcode.script':
-                script=rpc.get('params',{}).get('script','')
-                if not isinstance(script,str): raise ValueError('Invalid script')
-                command_events(script,emit)
-            process.stdin.write(json.dumps({'message':message}).encode()+b'\n');process.stdin.flush()
+            response = check_message(message, emit)
+            if response is not None:
+                write_frame(handler.connection, lock, 1, json.dumps(response).encode())
+                continue
+            process.stdin.write(json.dumps({'message':message}, ensure_ascii=False).encode()+b'\n');process.stdin.flush()
     except Exception:
         if not receiver:
             try: handler.send_error(502,'Native WebSocket unavailable')
