@@ -123,8 +123,16 @@ def scanner_tool(user_agent):
 
 def rule_label(event):
     """Return the MITRE ATT&CK label from transparent single-event rules."""
+    if protocol_error(event):
+        return BENIGN
     label = _attack_label(event)
     return _routine(event) if label == BENIGN else label
+
+
+def protocol_error(event):
+    metadata = event.get('metadata') or {}
+    return (event.get('event_type') == 'api.request' and event.get('outcome') == 'rejected'
+            and (metadata.get('protocol_error') is True or metadata.get('method') == '[invalid]'))
 
 
 def _attack_label(event):
@@ -244,7 +252,8 @@ def _text(verdict):
 def describe_event(event):
     verdict = _verdict(rule_label(event), 'rule')
     am = am_detail(event)
-    return {'attack_classification': _text(verdict) + ' [rule]', 'process_mapping': am['label'],
+    classification = '' if protocol_error(event) else _text(verdict) + ' [rule]'
+    return {'attack_classification': classification, 'process_mapping': am['label'],
             'am': am, 'verdict': verdict}
 
 
@@ -268,6 +277,8 @@ def merge_prediction(row, section, subsection, confidence, status):
     """Combine a stored ML prediction with the rule verdict for display."""
     rule = row.get('verdict') or describe_event(row['event'])['verdict']
     ml = {'section': section, 'subsection': subsection, 'confidence': confidence, 'status': status}
+    if protocol_error(row['event']):
+        return {**row, 'verdict': rule, 'attack_classification': '', 'ml_prediction': ml}
     label = to_label(subsection)
     if label == BENIGN and rule['label'] != BENIGN and status not in ML_FALLBACK:
         # The model can add detections from sequences; it never hides a rule detection.
