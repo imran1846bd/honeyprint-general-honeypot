@@ -58,15 +58,27 @@ function toast(message, type = 'info', durationMs = 2200) {
 }
 
 function setupTabs() {
-    document.querySelectorAll('.tab').forEach(tab => {
-        tab.addEventListener('click', () => {
-            document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-            document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-            tab.classList.add('active');
-            const target = tab.getAttribute('data-tab');
-            document.getElementById('tab-' + target).classList.add('active');
-        });
-    });
+    for (const tab of document.querySelectorAll('.tab[data-tab]')) {
+        tab.addEventListener('click', () => activateTab(tab.dataset.tab, true));
+    }
+    const restore = () => activateTab(location.hash.slice(1)) || activateTab('temperature');
+    window.addEventListener('popstate', restore);
+    window.addEventListener('hashchange', restore);
+    restore();
+}
+
+function activateTab(name, updateHistory = false) {
+    const tabs = [...document.querySelectorAll('.tab[data-tab]')];
+    const selected = tabs.find(tab => tab.dataset.tab === name);
+    const panel = document.getElementById('tab-' + name);
+    if (!selected || !panel) return false;
+    for (const tab of tabs) tab.classList.toggle('active', tab === selected);
+    for (const candidate of document.querySelectorAll('.tab-content')) {
+        candidate.classList.toggle('active', candidate === panel);
+    }
+    const hash = '#' + name;
+    if (updateHistory && location.hash !== hash) history.pushState(null, '', hash);
+    return true;
 }
 
 // === Authentication ===
@@ -132,11 +144,19 @@ function loginSuccess(data) {
     }
 }
 
-function doLogout() {
-    isLoggedIn = false;
-    apiKey = '';
-    document.cookie = 'octoprint_session=; Max-Age=0';
-    showLogin();
+async function doLogout() {
+    try {
+        const response = await fetch('/api/logout', {method: 'POST'});
+        if (!response.ok) throw Error('Logout failed');
+        isLoggedIn = false;
+        if (ws) {
+            ws.onclose = null;
+            ws.close();
+        }
+        window.location.assign(location.pathname);
+    } catch (error) {
+        toast(error.message, 'error', 3000);
+    }
 }
 
 // === Dashboard ===
@@ -706,10 +726,7 @@ async function selectFile(name) {
         const text = await resp.text();
         renderGcode(name, text);
         // Switch to GCode Viewer tab
-        document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-        document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-        document.querySelector('.tab[data-tab="gcode"]').classList.add('active');
-        document.getElementById('tab-gcode').classList.add('active');
+        activateTab('gcode', true);
     } catch (e) {
         termLog('Error: ' + e.message, 'err');
     }
