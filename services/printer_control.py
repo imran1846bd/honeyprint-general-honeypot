@@ -68,12 +68,12 @@ class PrinterControl:
         self.platform = 'octoprint' if self.main_variant else platform
         self.port = port
         self.control_token = (Path(runtime_dir) / instance_id / 'control_token'
-                              if platform == 'klipper' and runtime_dir and instance_id else None)
+                              if platform in ('klipper', 'custom_lab') and runtime_dir and instance_id else None)
         self.credentials = (Path(runtime_dir) / instance_id / 'credentials.json'
                             if platform == 'octoprint' and runtime_dir and instance_id else None)
 
     def _internal(self):
-        # Marks the console's own requests so the Klipper bridge does not record them twice.
+        # Marks the console's own requests so the Klipper bridge and custom lab do not record them twice.
         try:
             return {'X-HoneyPrint-Control': self.control_token.read_text().strip()} if self.control_token else {}
         except OSError:
