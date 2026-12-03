@@ -61,7 +61,7 @@ class EvidenceReader:
             args += list(tools)
             query += ''' AND (
                 json_extract(payload, '$.event_type') IN (
-                    'ui.interaction','printer.command','network.connection',
+                    'ui.interaction','auth.login','auth.logout','printer.command','network.connection',
                     'manufacturing.stage',
                     'ssh.auth','ssh.command','ssh.upload',
                     'telnet.auth','telnet.command','telnet.upload',
@@ -73,9 +73,18 @@ class EvidenceReader:
                      AND json_extract(payload, '$.metadata.route') != '/honeyprint/interactions')
                     OR (json_extract(payload, '$.metadata.status') >= 400
                         AND COALESCE(json_extract(payload, '$.metadata.route'),'')
-                            NOT IN ('frontend','asset'))))
+                            NOT IN ('frontend','asset'))
+                    -- The custom lab drops its own page polling at the source, so every
+                    -- other successful read (page load, download, a script's GET) is shown.
+                    OR (json_extract(payload, '$.platform') = 'custom_lab'
+                        AND COALESCE(json_extract(payload, '$.metadata.route'),'') NOT IN (
+                            '/honeyprint/interactions','/honeyprint-interactions.js','/favicon.ico'))))
+                OR (json_extract(payload, '$.event_type') = 'printer.state' AND
+                    json_extract(payload, '$.action') IN ('shutdown','firmware_restart','recovered',
+                                                         'observation_interrupted','observation_restored'))
                 OR (json_extract(payload, '$.event_type') = 'api.request' AND
-                    json_extract(payload, '$.metadata.method') NOT IN (
+                    (json_extract(payload, '$.outcome') = 'rejected'
+                     OR COALESCE(json_extract(payload, '$.metadata.method'),'') NOT IN (
                         'server.info','printer.info','printer.objects.query',
                         'printer.objects.subscribe','server.files.list',
                         'server.files.get_directory','server.temperature_store',
@@ -86,7 +95,7 @@ class EvidenceReader:
                         'server.database.list','server.database.get_item',
                         'server.database.post_item',
                         'server.config','machine.system_info',
-                        'server.connection.identify'))
+                        'server.connection.identify')))
             ) AND NOT (json_extract(payload, '$.event_type') = 'printer.job'
                        AND json_extract(payload, '$.action') = 'progress')
               AND NOT (json_extract(payload, '$.event_type') = 'printer.command'
