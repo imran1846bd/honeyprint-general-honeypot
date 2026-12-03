@@ -86,7 +86,8 @@ _SCRIPT = '''(() => {
     if (text != null) n.textContent = String(text); return n; };
   const td = (row, value, cls) => { const c = el('td', cls, value == null ? '' : value); row.appendChild(c); return c; };
   const brief = event => { const m = event.metadata || {};
-    return [m.control, m.filename, m.command, m.method, m.gcode, m.route, m.topic, m.topic_filter, m.status]
+    const page = m.from && m.page ? m.from + ' → ' + m.page : m.page;
+    return [m.control, page, m.reason, m.filename, m.command, m.method, m.gcode, m.route, m.topic, m.topic_filter, m.status]
       .filter(v => v != null && v !== '').map(String).join(' · ').slice(0, 160) || 'Metadata'; };
   const localTime = ts => { const d = new Date(ts); return isNaN(d) ? ts : d.toLocaleString(); };
   function attackLevels(v) {
@@ -107,10 +108,12 @@ _SCRIPT = '''(() => {
     row.appendChild(c);
   }
   function renderEvents(items) {
+    const opened = new Set([...eventsBody.querySelectorAll('details[open]')].map(node => node.closest('tr').dataset.sequence));
     const frag = document.createDocumentFragment();
     for (const item of items) {
       const e = item.event, v = item.verdict || {}, row = el('tr');
       row.className = 'sev-' + (v.severity || 'info');
+      row.dataset.sequence = item.sequence;
       td(row, item.sequence, 'mono'); td(row, localTime(e.timestamp), 'time');
       td(row, e.instance_id); td(row, e.source);
       td(row, e.event_type, 'mono'); td(row, e.action + ' / ' + e.outcome);
@@ -119,6 +122,7 @@ _SCRIPT = '''(() => {
       if (am.component) ac.appendChild(el('div', 'note', 'Component: ' + am.component +
         (am.honeypot_stage ? ' (HoneyPrint stage ' + am.honeypot_stage + ')' : '')));
       const c = el('td'), d = el('details');
+      d.open = opened.has(String(item.sequence));
       d.append(el('summary', null, brief(e)), el('pre', null, JSON.stringify(e.metadata || {}, null, 2)));
       c.appendChild(d); row.appendChild(c); frag.appendChild(row);
     }
@@ -225,7 +229,7 @@ _SCRIPT = '''(() => {
   else fetch('/api/summary?' + query).then(r => r.ok && r.json()).then(s => s && renderSummary(s)).catch(() => {});
 })();'''
 
-VIEWS = ('all', 'suspicious')
+VIEWS = {'all': 'All interactions', 'raw': 'All captured events', 'suspicious': 'Medium and high severity'}
 
 
 def read_findings(path, *, instance_id=None, limit=100, timeout=5):
@@ -356,8 +360,11 @@ def render_page(rows, findings, *, instance_id='', event_type='', cursor=0, page
     def text(value): return escape(str(value), quote=True)
     def brief(event):
         metadata = event.get('metadata') or {}
-        values = [metadata.get(key) for key in ('control', 'filename', 'command', 'method', 'gcode',
-                                                'route', 'topic', 'topic_filter', 'status')]
+        page = metadata.get('page')
+        if page and metadata.get('from'):
+            page = f"{metadata['from']} → {page}"
+        values = [metadata.get('control'), page, *[metadata.get(key) for key in (
+            'reason', 'filename', 'command', 'method', 'gcode', 'route', 'topic', 'topic_filter', 'status')]]
         return (' · '.join(str(value) for value in values if value is not None and value != '')[:160]
                 or 'Metadata')
     card = lambda key, label: f'<div class="card"><span>{label}</span><b id="{key}">–</b></div>'
@@ -386,8 +393,8 @@ def render_page(rows, findings, *, instance_id='', event_type='', cursor=0, page
             '<label>Instance<select name="instance">'+_options(instances, instance_id, 'All instances')+'</select></label>',
             '<label>Event type<input name="type" value="'+text(event_type)+'" placeholder="e.g. ssh.auth"></label>',
             '<label>Show<select name="view">'+''.join(
-                f'<option value="{v}"{" selected" if v == view else ""}>{"All interactions" if v == "all" else "Medium and high severity"}</option>'
-                for v in VIEWS)+'</select></label>',
+                f'<option value="{v}"{" selected" if v == view else ""}>{label}</option>'
+                for v, label in VIEWS.items())+'</select></label>',
             '<button type="submit">Apply</button></form>',
             '<div class="actions"><a href="/api/logs/download">Download all logs (CSV)</a>']
     if action_token is not None:
@@ -396,7 +403,8 @@ def render_page(rows, findings, *, instance_id='', event_type='', cursor=0, page
                     '<button class="danger" type="submit">Clear captured logs</button>'
                     '<span class="note">Deletes captured events and findings; lifecycle markers remain.</span></form>')
     body.append('</div>')
-    body.extend([f'<h2>Interactions</h2><p class="sub">Showing {len(rows)} most recent interactions'+
+    shown = 'captured events' if view == 'raw' else 'interactions'
+    body.extend([f'<h2>Interactions</h2><p class="sub">Showing {len(rows)} most recent {shown}'+
                  (f' before sequence {cursor}' if cursor else '')+'. Classifications are indicators for review, not confirmed attacks. '
                  'Section = MITRE ATT&amp;CK tactic; below it the technique › sub-technique and its ID. <b>ML</b> = trained model; <b>Rule</b> = transparent rule used when the model is not confident enough or has not seen that event type.</p>',
                  '<div class="table-wrap"><table><thead><tr><th>Seq</th><th>Time</th><th>Instance</th><th>Channel</th><th>Event</th><th>Action / outcome</th><th>Classification</th><th>AM process stage</th><th>Details</th></tr></thead><tbody id="events-body">'])
@@ -404,7 +412,7 @@ def render_page(rows, findings, *, instance_id='', event_type='', cursor=0, page
         e = row['event']
         verdict, severity = _verdict_html(row)
         details = text(json.dumps(e.get('metadata', {}), indent=2, ensure_ascii=False))
-        body.append(f'<tr class="sev-{text(severity)}">' + ''.join(
+        body.append(f'<tr class="sev-{text(severity)}" data-sequence="{text(row["sequence"])}">' + ''.join(
             '<td>'+text(v)+'</td>' for v in
             [row['sequence'], e['timestamp'], e['instance_id'], e.get('source', ''), e['event_type'],
              f"{e['action']} / {e['outcome']}"])
@@ -487,7 +495,7 @@ def create_server(database: Path, *, alerts: Path | None = None, predictions: Pa
         if view != 'suspicious':
             rows = reader.read_latest_events(before_sequence=before, limit=limit,
                                              instance_id=instance or None, event_type=kind or None,
-                                             interactions_only=True)
+                                             interactions_only=view != 'raw')
             return add_predictions(describe_rows(rows), predictions, timeout=sqlite_timeout)
         selected, cursor = [], before
         for _ in range(5):  # bounded scan for suspicious rows
