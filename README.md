@@ -8,18 +8,18 @@ For the Klipper-only EC2 installation with independent packet capture and an aut
 
 ## One configuration and one honeypot URL
 
-HoneyPrint uses one `.env` file to select the honeypot. Choose OctoPrint, Klipper or custom, then run the same launcher. Each single-platform selection serves its own interface at the same address: **http://127.0.0.1:8084**. Keep the port and runtime directory unchanged when switching platforms so the address stays the same. Managed framework modes write evidence to the shared runtime database.
+HoneyPrint uses one `.env` file to select the honeypot. Choose one platform, then run `./run.sh`. The selected platform serves its UI at `http://127.0.0.1:<HONEYPRINT_PORT>`; the template sets that port to **8084**. The analyst dashboard has a separate port, **8090** by default. Keep `HONEYPRINT_RUNTIME_DIR` unchanged when switching platforms if you want their evidence in the same databases.
 
 ```text
-.env
-  |
-  +-- HONEYPRINT_PLATFORM=octoprint      --> Native OctoPrint + Virtual Printer
-  +-- HONEYPRINT_PLATFORM=octoprint-main --> OctoPrint Main (bundled simulator)
-  +-- HONEYPRINT_PLATFORM=klipper   --> Mainsail + Moonraker + Klipper AVR
-  +-- HONEYPRINT_PLATFORM=custom    --> Built-in lab / own code / existing API
-                                       |
-                                       v
-                             http://127.0.0.1:8084
+.env: HONEYPRINT_PLATFORM selects ONE running interface
+  octoprint       -> native OctoPrint + Virtual Printer
+  octoprint-main  -> bundled OctoPrint Main simulator
+  klipper         -> Mainsail + Moonraker + simulated Klipper AVR
+  custom          -> built-in lab, configured local code, or existing API
+
+Selected UI: http://127.0.0.1:<HONEYPRINT_PORT>  (default 8084)
+Analyst UI:  http://127.0.0.1:<HONEYPRINT_DASHBOARD_PORT>  (default 8090)
+Evidence:    <HONEYPRINT_RUNTIME_DIR>/events.sqlite3  (default path)
 ```
 
 One platform runs at a time in this flow. Changing `.env` takes effect after a restart; it does not replace a running instance automatically.
@@ -30,10 +30,10 @@ Follow these steps from a **new GitHub ZIP download**. Run the commands inside t
 
 ### 1. Download the project
 
-Open [the HoneyPrint GitHub repository](https://github.com/imran1846bd/honeyprint-general-honeypot), choose **Code → Download ZIP**, extract it, and place the resulting `honeyprint-general-honeypot-main` folder on your Desktop. Open Terminal:
+Open the [HoneyPrint `klipper` branch](https://github.com/imran1846bd/honeyprint-general-honeypot/tree/klipper), choose **Code → Download ZIP**, extract it, and place the resulting `honeyprint-general-honeypot-klipper` folder on your Desktop. Open Terminal:
 
 ```bash
-cd "$HOME/Desktop/honeyprint-general-honeypot-main"
+cd "$HOME/Desktop/honeyprint-general-honeypot-klipper"
 ls run.sh .env.example
 ```
 
@@ -113,7 +113,20 @@ Wait for shutdown before starting again. If you changed `HONEYPRINT_RUNTIME_DIR`
 
 ### 6. Find logs and handle common startup errors
 
-With the default runtime directory, raw interaction evidence is in `.honeyprint/quickstart/events.sqlite3`, analysis and ML results are in `.honeyprint/quickstart/analysis.sqlite3`, and the dashboard is at port 8090. The launcher also prints these paths after readiness.
+With the template settings, use these locations from the project folder:
+
+| Data | Default location | What it contains |
+| --- | --- | --- |
+| Interaction events | `.honeyprint/quickstart/events.sqlite3` | Normalized web, API, console, upload, printer and lifecycle events; the CSV export comes from this evidence |
+| Analysis results | `.honeyprint/quickstart/analysis.sqlite3` | Rule findings and optional ML predictions derived from events |
+| Dashboard access records | `.honeyprint/quickstart/dashboard-auth/access.sqlite3` | Dashboard authentication and access records, separate from printer interaction evidence |
+| Retained uploads | `.honeyprint/quickstart/artifacts/<instance-id>/` | Framework-retained G-code; Klipper named copies are under that instance's `uploaded/` directory |
+| Klipper failure log | `.honeyprint/quickstart/klipper-failure.log` | Native logs copied when a managed Klipper runtime fails; this file may not exist after a healthy run |
+| OctoPrint native logs | `.honeyprint/quickstart/<instance-id>/logs/` | OctoPrint's own logs when that managed instance is used |
+| OctoPrint server console | `.honeyprint/quickstart/<instance-id>/server-console.log` | Managed OctoPrint process output |
+| Local Klipper packet capture (macOS) | `~/Desktop/HoneyPrintEvidence/klipper/` | PCAP segments, finalized days and weekly archives when local capture is enabled |
+
+The analyst dashboard reads the databases at `http://127.0.0.1:8090` by default. It can download captured interactions as CSV; PCAP and platform-native logs remain separate files. The launcher prints the actual database paths and URLs after readiness. `HONEYPRINT_RUNTIME_DIR`, `HONEYPRINT_EVIDENCE_DB_NAME`, `HONEYPRINT_ANALYSIS_DB_NAME`, `HONEYPRINT_ARTIFACT_DIR` and `HONEYPRINT_LOCAL_PCAP_DIR` can change these destinations; existing data is not moved automatically. `.env` and runtime evidence are local and excluded from Git.
 
 - **Python 3.15 / incompatible OctoPrint:** use the current GitHub download and ensure Python 3.11–3.13 is installed. The current launcher picks a compatible interpreter and replaces only generated, incompatible environments.
 - **Port already in use:** stop the earlier HoneyPrint run. If a different app owns the port, change `HONEYPRINT_PORT` or `HONEYPRINT_DASHBOARD_PORT` in `.env`, save, and restart. The printed URL changes with the port.
