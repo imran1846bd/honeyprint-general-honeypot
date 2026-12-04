@@ -1,5 +1,5 @@
 [Unit]
-Description=Private authenticated HoneyPrint Klipper dashboard
+Description=Private HoneyPrint Klipper dashboard
 RequiresMountsFor=/data/honeyprint
 BindsTo=data-honeyprint.mount
 StartLimitIntervalSec=0
@@ -18,7 +18,7 @@ RestartSec=5
 UMask=0007
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/data/honeyprint/klipper/admin /data/honeyprint/klipper/interaction_logs
+ReadWritePaths=/data/honeyprint/klipper/interaction_logs
 RestrictAddressFamilies=AF_UNIX AF_INET
 PrivateTmp=yes
 ProtectHome=yes
