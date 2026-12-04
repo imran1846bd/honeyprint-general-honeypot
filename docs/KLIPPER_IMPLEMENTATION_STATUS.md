@@ -14,6 +14,12 @@ The independent test files are kept locally and are not part of the deployment r
 
 The accelerated tests supply dates directly to the splitter and finalizer. The installed services always use the real UTC clock.
 
+## Klipper Mac and Ubuntu launch checks
+
+- Mac local launch owns the HTTP listeners on 80 and 8080 and the HTTPS listener on 443. The launcher requests sudo for initial low-port binding and tcpdump. It checks the advertised ports before reporting readiness. The native Klipper simulator answered HTTP and HTTPS over three isolated listeners, returned two consecutive Moonraker RPC responses over WSS, and freed the inherited sockets on shutdown. This test used unprivileged alternate ports. Testing the complete launch on Mac's actual 80 and 443 requires interactive sudo.
+- Ubuntu's HTTPS proxy and certificate, dual HTTP endpoints, packet filter, and systemd unit definitions passed isolated checks. Service-port capture includes 80, 443, 8080, 2223, 23 and 1883. Admin SSH 22 and the private dashboard 8090 are excluded. The `--no-s3` bootstrap does not install AWS CLI, and the guide documents private dashboard access with an SSH tunnel.
+- The actual Ubuntu x86-64 EC2 bootstrap, evidence mount after reboot and remote access remain commissioning checks.
+
 ## Awaiting commissioning on AWS
 
 - Run the complete bootstrap on a dedicated x86-64 Ubuntu 24.04 EC2 instance. Confirm the actual encrypted Nitro EBS device, mount restoration on reboot, user-systemd rootless Docker and cgroup delegation.
