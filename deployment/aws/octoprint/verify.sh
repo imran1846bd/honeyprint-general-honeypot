@@ -41,10 +41,10 @@ PY
 if [[ ${1:-} == gate ]]; then exit 0; fi
 
 python3 - <<'PY'
+import http.client
 import json
 from pathlib import Path
 from time import monotonic, sleep
-from urllib.request import Request, urlopen
 
 root = Path('/data/honeyprint/octoprint/interaction_logs')
 
@@ -56,9 +56,15 @@ def ready():
     headers = {'X-Api-Key': credentials['api_key']}
 
     def get(path):
-        request = Request('http://127.0.0.1:8081' + path, headers=headers)
-        with urlopen(request, timeout=2) as response:
+        connection = http.client.HTTPConnection('127.0.0.1', 8081, timeout=2)
+        try:
+            connection.request('GET', path, headers=headers)
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ValueError('OctoPrint API is not ready')
             return json.load(response)
+        finally:
+            connection.close()
 
     return (get('/api/version').get('server')
             and get('/api/connection')['current']['port'] == 'VIRTUAL'
@@ -69,8 +75,8 @@ while monotonic() < deadline:
     try:
         if ready():
             break
-    except (OSError, ValueError, KeyError):
-        # The backend can be listening while the virtual printer connects.
+    except (OSError, ValueError, KeyError, http.client.HTTPException):
+        # OctoPrint's intermediary startup server can return a bare 404 body.
         pass
     sleep(1)
 else:
