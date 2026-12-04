@@ -155,10 +155,10 @@ if cfg['s3']['bucket']:
         {'deployment_id': identity['deployment_id'], 'probe': 'HoneyPrint S3 write/read'})
 PY
 
-install -m 0644 deployment/aws/octoprint/systemd/* /etc/systemd/system/
 for unit in octoprint-https.service octoprint-app.service octoprint-monitor.service; do
     if systemctl is-active --quiet "$unit"; then systemctl stop "$unit"; fi
 done
+install -m 0644 deployment/aws/octoprint/systemd/* /etc/systemd/system/
 install -m 0644 "$scratch/engine.env" "$settings/engine.env"
 link="$base/.current-${release##*/}"
 ln -s "$release" "$link"
