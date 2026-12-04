@@ -128,6 +128,20 @@ With the template settings, use these locations from the project folder:
 
 The analyst dashboard reads the databases at `http://127.0.0.1:8090` by default. It can download captured interactions as CSV; PCAP and platform-native logs remain separate files. The launcher prints the actual database paths and URLs after readiness. `HONEYPRINT_RUNTIME_DIR`, `HONEYPRINT_EVIDENCE_DB_NAME`, `HONEYPRINT_ANALYSIS_DB_NAME`, `HONEYPRINT_ARTIFACT_DIR` and `HONEYPRINT_LOCAL_PCAP_DIR` can change these destinations; existing data is not moved automatically. `.env` and runtime evidence are local and excluded from Git.
 
+**On AWS EC2, these macOS Desktop paths do not apply.** The Klipper AWS bootstrap mounts its separate evidence disk at `/data/honeyprint` and stores data under `/data/honeyprint/klipper/`:
+
+| EC2 data | EC2 path |
+| --- | --- |
+| Captured interactions | `/data/honeyprint/klipper/interaction_logs/events.sqlite3` |
+| Analysis and ML results | `/data/honeyprint/klipper/interaction_logs/analysis.sqlite3` |
+| Open packet captures | `/data/honeyprint/klipper/active/` |
+| Closed packet segments | `/data/honeyprint/klipper/segments/` |
+| Finalized daily PCAP and checksums | `/data/honeyprint/klipper/pcap/klipper_week_N/` |
+| Weekly archives | `/data/honeyprint/klipper/archives/` |
+| Collector operational logs | `/data/honeyprint/klipper/collector_logs/` |
+
+The EC2 dashboard listens only on `127.0.0.1:8090` on the instance. Open it through the SSH or SSM port forwarding described in the [AWS deployment guide](KLIPPER_AWS_DEPLOYMENT_STEPS.md). S3 copies are optional and require the bucket configuration; the local evidence disk remains the primary location.
+
 - **Python 3.15 / incompatible OctoPrint:** use the current GitHub download and ensure Python 3.11–3.13 is installed. The current launcher picks a compatible interpreter and replaces only generated, incompatible environments.
 - **Port already in use:** stop the earlier HoneyPrint run. If a different app owns the port, change `HONEYPRINT_PORT` or `HONEYPRINT_DASHBOARD_PORT` in `.env`, save, and restart. The printed URL changes with the port.
 - **Klipper or OctoPrint Main build fails:** verify Docker is running with `docker info`, then retry `./run.sh`.
