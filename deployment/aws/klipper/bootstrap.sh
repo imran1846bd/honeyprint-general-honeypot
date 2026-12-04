@@ -185,8 +185,6 @@ with SQLiteStorage(runtime / 'events.sqlite3'), AlertStore(runtime / 'analysis.s
 with closing(open_store(runtime / 'analysis.sqlite3')):
     pass
 PY
-runuser -u hp-monitor -- "$release/.venv/bin/python" -m deployment.aws.klipper.admin initialize
-
 # S3 preflight is a private idempotent probe in this deployment namespace.
 runuser -u hp-capture -g hp-evidence -- env AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null \
     "$release/.venv/bin/python" - <<'PY'
@@ -248,5 +246,5 @@ if ! systemctl start klipper-https.service || ! "$base/current/deployment/aws/kl
     exit 1
 fi
 echo 'Klipper Mainsail is on TCP 80, 8080 and HTTPS 443. Dashboard 127.0.0.1:8090 is accessible through SSM.'
-echo 'First dashboard login uses temporary admin/admin and requires a password change.'
+echo 'The private dashboard opens without a login through an SSH or SSM tunnel.'
 echo 'Capture, evidence archives, and deployment state are under /data/honeyprint/klipper.'
