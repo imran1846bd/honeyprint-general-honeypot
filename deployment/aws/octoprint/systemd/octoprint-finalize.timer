@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule OctoPrint evidence maintenance
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00 UTC
+Persistent=true
+AccuracySec=30s
+Unit=octoprint-finalize.service
+
+[Install]
+WantedBy=timers.target
