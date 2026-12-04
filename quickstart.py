@@ -21,6 +21,15 @@ import time
 ROOT = Path(__file__).resolve().parent
 
 
+def start_console(command, env, listener):
+    if listener is None:
+        return subprocess.Popen(command, cwd=ROOT, env=env, start_new_session=True)
+    with listener:
+        descriptor = listener.fileno()
+        return subprocess.Popen([*command, '--listener-fd', str(descriptor)], cwd=ROOT, env=env,
+                                start_new_session=True, pass_fds=(descriptor,))
+
+
 def last_sequence(database, timeout=5):
     if not database.exists(): return 0
     with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True, timeout=timeout)) as connection:
@@ -107,7 +116,7 @@ def main(argv=None):
         if generated:generated.cleanup()
         parser.error(str(error))
     if args.duration is not None and (not math.isfinite(args.duration) or not 0 < args.duration <= 86400): parser.error('Invalid duration')
-    children=[];stopping=threading.Event()
+    children=[];stopping=threading.Event();local_capture=None;local_listeners=[];console_listeners={}
     shutdown_signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     previous={sig:signal.getsignal(sig) for sig in shutdown_signals}
     for sig in previous:signal.signal(sig,lambda *_:stopping.set())
@@ -154,6 +163,11 @@ def main(argv=None):
         if not expected:raise ValueError('No configured instances')
         if args.analyst_enabled and any(args.dashboard_port in instance['services'].values() for instance in config['instances']):
             raise ValueError('Dashboard port conflicts with a platform port')
+        mac_klipper = (sys.platform == 'darwin' and len(config['instances']) == 1
+                       and config['instances'][0]['platform'] == 'klipper'
+                       and config['instances'][0]['deployment'] == 'managed')
+        reserve_mac_ssh = mac_klipper and ssh_enabled and ssh_host == '127.0.0.1' and ssh_port == 22
+        reserve_mac_telnet = mac_klipper and telnet_enabled and telnet_host == '127.0.0.1' and telnet_port == 23
         if ssh_enabled:
             if len(config['instances']) != 1:
                 raise ValueError('SSH decoy requires one selected platform instance')
@@ -161,10 +175,11 @@ def main(argv=None):
                 raise ValueError('SSH port conflicts with the analyst dashboard port')
             if any(ssh_port in instance['services'].values() for instance in config['instances']):
                 raise ValueError('SSH port conflicts with a platform port')
-            with socket.socket() as probe:
-                try:probe.bind((ssh_host,ssh_port))
-                except OSError:
-                    raise RuntimeError(f'SSH port {ssh_port} is already in use. Change HONEYPRINT_SSH_PORT in .env') from None
+            if not reserve_mac_ssh:
+                with socket.socket() as probe:
+                    try:probe.bind((ssh_host,ssh_port))
+                    except OSError:
+                        raise RuntimeError(f'SSH port {ssh_port} is unavailable. Check HONEYPRINT_SSH_PORT in .env') from None
         if telnet_enabled:
             if len(config['instances']) != 1:
                 raise ValueError('Telnet decoy requires one selected platform instance')
@@ -174,10 +189,11 @@ def main(argv=None):
                 raise ValueError('Telnet port conflicts with a platform port')
             if ssh_enabled and telnet_port == ssh_port:
                 raise ValueError('Telnet port conflicts with the SSH port')
-            with socket.socket() as probe:
-                try:probe.bind((telnet_host,telnet_port))
-                except OSError:
-                    raise RuntimeError(f'Telnet port {telnet_port} is already in use. Change HONEYPRINT_TELNET_PORT in .env') from None
+            if not reserve_mac_telnet:
+                with socket.socket() as probe:
+                    try:probe.bind((telnet_host,telnet_port))
+                    except OSError:
+                        raise RuntimeError(f'Telnet port {telnet_port} is unavailable. Check HONEYPRINT_TELNET_PORT in .env') from None
         if mqtt_enabled:
             if len(config['instances']) != 1:
                 raise ValueError('MQTT decoy requires one selected platform instance')
@@ -190,6 +206,34 @@ def main(argv=None):
                 try:probe.bind((mqtt_host,mqtt_port))
                 except OSError:
                     raise RuntimeError(f'MQTT port {mqtt_port} is already in use. Change HONEYPRINT_MQTT_PORT in .env') from None
+        if mac_klipper:
+            web_port = config['instances'][0]['services']['web_port']
+            capture_enabled = os.environ.get('HONEYPRINT_LOCAL_PCAP', '1') != '0'
+            aliases_enabled = web_port == 8080 and os.environ.get('HONEYPRINT_LOCAL_STANDARD_PORTS', '1') != '0'
+            from deployment.local_web import WEB_PORTS, acquire_aliases, prepare_certificate
+            web_ports = WEB_PORTS if aliases_enabled else ()
+            reserved_console_ports = tuple(port for port, enabled in ((22, reserve_mac_ssh), (23, reserve_mac_telnet))
+                                           if enabled)
+            if capture_enabled or web_ports or reserved_console_ports:
+                print('macOS needs sudo for the enabled standard ports and packet capture.', flush=True)
+                subprocess.run(['/usr/bin/sudo', '-v'], check=True)
+            if web_ports or reserved_console_ports:
+                listeners = acquire_aliases((*web_ports, *reserved_console_ports))
+                local_listeners = listeners[:len(web_ports)]
+                console_listeners = dict(zip(reserved_console_ports, listeners[len(web_ports):], strict=True))
+            if aliases_enabled:
+                certificate, key = prepare_certificate(ROOT / '.honeyprint' / 'local-tls')
+                child_env['_HONEYPRINT_MAC_WEB_FDS'] = ','.join(str(listener.fileno()) for listener in local_listeners)
+                child_env['_HONEYPRINT_MAC_WEB_CERT'] = str(certificate)
+                child_env['_HONEYPRINT_MAC_WEB_KEY'] = str(key)
+            if capture_enabled:
+                from deployment.local_pcap import LocalCapture
+                pcap_dir = selected['local_pcap_dir'] if selected else None
+                companion_ports = (port for port, enabled in ((ssh_port, ssh_enabled), (telnet_port, telnet_enabled),
+                                                             (mqtt_port, mqtt_enabled)) if enabled)
+                extra_ports = (*web_ports, *companion_ports)
+                local_capture = LocalCapture(web_port, stopping, pcap_dir, extra_ports=extra_ports)
+                local_capture.start()
         runtime=args.runtime_dir.absolute();database=runtime/settings['evidence_db_name'];alerts=runtime/settings['analysis_db_name']
         if database.resolve() == alerts.resolve(): raise ValueError('Evidence and analysis paths must differ')
         if args.analyst_enabled:
@@ -207,12 +251,21 @@ def main(argv=None):
         if main_variant:
             command = [sys.executable, '-m', 'deployment.octoprint_main',
                        str(args.config), str(runtime)]
-        children.append(subprocess.Popen(command,cwd=ROOT,env=child_env,start_new_session=True))
+        try:
+            children.append(subprocess.Popen(command, cwd=ROOT, env=child_env, start_new_session=True,
+                                             pass_fds=tuple(listener.fileno() for listener in local_listeners)))
+        finally:
+            for listener in local_listeners:
+                listener.close()
+            local_listeners.clear()
         deadline=time.monotonic()+settings['startup_timeout_seconds']
         while not runtime_ready(database,baseline,expected,timeout=settings['sqlite_busy_timeout_seconds']):
             if stopping.wait(0.1):return 0
             if children[0].poll() is not None or time.monotonic()>deadline:
                 raise RuntimeError('Framework startup failed')
+        if child_env.get('_HONEYPRINT_MAC_WEB_FDS'):
+            from deployment.local_web import verify_aliases
+            verify_aliases(certificate)
         if ssh_enabled:
             instance=config['instances'][0]
             control_args=(['--control-port',str(instance['services']['web_port']),
@@ -228,7 +281,7 @@ def main(argv=None):
                 '--host',ssh_host,'--port',str(ssh_port),'--database',str(database),
                 '--instance-id',instance['id'],'--platform',instance['platform'],
                 '--host-key',str(runtime/'ssh_host_key'),'--ready-file',str(ssh_ready),*control_args]
-            children.append(subprocess.Popen(ssh_command,cwd=ROOT,env=ssh_env,start_new_session=True))
+            children.append(start_console(ssh_command, ssh_env, console_listeners.pop(ssh_port, None)))
             deadline=time.monotonic()+10
             while not ssh_ready.exists():
                 if stopping.wait(0.1):return 0
@@ -249,7 +302,7 @@ def main(argv=None):
                 '--host',telnet_host,'--port',str(telnet_port),'--database',str(database),
                 '--instance-id',instance['id'],'--platform',instance['platform'],
                 '--ready-file',str(telnet_ready),*control_args]
-            children.append(subprocess.Popen(telnet_command,cwd=ROOT,env=telnet_env,start_new_session=True))
+            children.append(start_console(telnet_command, telnet_env, console_listeners.pop(telnet_port, None)))
             deadline=time.monotonic()+10
             while not telnet_ready.exists():
                 if stopping.wait(0.1):return 0
@@ -318,6 +371,8 @@ def main(argv=None):
                 finally:connection.close()
                 if time.monotonic()>deadline:raise RuntimeError('Dashboard startup failed')
         links=', '.join(f'http://127.0.0.1:{i["services"]["web_port"]}' for i in config['instances'])
+        if child_env.get('_HONEYPRINT_MAC_WEB_FDS'):
+            links = f'http://127.0.0.1, {links}, https://127.0.0.1'
         print(f'Local services ready. Honeypot: {links}. Logs: {database}. Ctrl-C stops all services.',flush=True)
         if settings['analysis_enabled']:print(f'Analysis findings: {alerts}',flush=True)
         if ssh_enabled:print(f'SSH decoy: ssh -p {ssh_port} {selected["ssh_username"]}@127.0.0.1',flush=True)
@@ -327,6 +382,8 @@ def main(argv=None):
         if args.model_zip:print('Advisory ML classification enabled; low-confidence and candidate results require review.',flush=True)
         started=time.monotonic()
         while not stopping.wait(0.2):
+            if local_capture:
+                local_capture.tick()
             if children[0].poll() == 0:break  # Explicit framework stop also closes companion services.
             if any(p.poll() is not None for p in children):raise RuntimeError('A local service stopped unexpectedly')
             if args.duration is not None and time.monotonic()-started>=args.duration:break
@@ -338,7 +395,15 @@ def main(argv=None):
             print(f'Local startup failed: {error}',file=sys.stderr)
         return 1
     finally:
-        stop_children(children, timeout=settings['shutdown_timeout_seconds'])
+        for listener in local_listeners:
+            listener.close()
+        for listener in console_listeners.values():
+            listener.close()
+        try:
+            stop_children(children, timeout=settings['shutdown_timeout_seconds'])
+        finally:
+            if local_capture:
+                local_capture.close()
         if ssh_ready_directory:ssh_ready_directory.cleanup()
         if telnet_ready_directory:telnet_ready_directory.cleanup()
         if mqtt_ready_directory:mqtt_ready_directory.cleanup()
