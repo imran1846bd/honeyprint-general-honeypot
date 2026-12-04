@@ -1,0 +1,36 @@
+[Unit]
+Description=HoneyPrint managed OctoPrint and virtual printer
+Requires=octoprint-guard.service
+Wants=octoprint-capture.service octoprint-https.service
+After=octoprint-guard.service octoprint-capture.service
+RequiresMountsFor=/data/honeyprint
+BindsTo=data-honeyprint.mount
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=hp-octoprint
+Group=hp-interactions
+WorkingDirectory=/opt/honeyprint-octoprint/current
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TZ=UTC
+Environment=HOME=/data/honeyprint/octoprint/interaction_logs
+EnvironmentFile=/etc/honeyprint-octoprint/engine.env
+ExecStartPre=+/opt/honeyprint-octoprint/current/deployment/aws/octoprint/verify.sh gate start
+ExecStart=/opt/honeyprint-octoprint/current/.venv/bin/python quickstart.py --env-file /etc/honeyprint-octoprint/app.env --no-bootstrap
+Restart=on-failure
+RestartSec=12
+TimeoutStopSec=75
+KillMode=mixed
+UMask=0007
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/honeyprint-octoprint/current/.honeyprint/launch /data/honeyprint/octoprint/interaction_logs
+InaccessiblePaths=-/home -/root -/run/docker.sock -/run/dbus/system_bus_socket -/run/systemd/resolve -/run/containerd -/data/honeyprint/octoprint/active -/data/honeyprint/octoprint/segments -/data/honeyprint/octoprint/pcap -/data/honeyprint/octoprint/archives
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
