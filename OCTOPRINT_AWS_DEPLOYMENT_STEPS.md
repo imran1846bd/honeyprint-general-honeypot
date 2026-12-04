@@ -7,7 +7,8 @@ separate deployment from the Klipper EC2 instance. No physical printer is
 connected. The OctoPrint UI is public on TCP 80 and 8080, HTTPS on 443; the
 OctoPrint backend listens only on 127.0.0.1:8081. The dashboard listens only
 on 127.0.0.1:8090 and is reached by an SSH or SSM tunnel, without an
-application login.
+application login. Bootstrap runs native Python and systemd services on Ubuntu.
+Docker is not required.
 
 ## 1. Create the instance and evidence disk
 
@@ -118,10 +119,11 @@ and private dashboard depend on them. In particular, `ANALYST_ENABLED=false`
 only disables a second dashboard inside the application; the dedicated
 private EC2 dashboard still starts on 8090.
 
-The template has camera disabled because the source camera's loopback stream
-is not exposed by this EC2 proxy. The UI, Virtual Printer, web/API uploads,
-printer controls, audit events, decoy consoles and PCAP capture do not depend
-on a camera. Do not claim webcam coverage from this deployment.
+New installations enable the bundled demo webcam by default. Nginx serves it
+at `/webcam/stream` on the OctoPrint web ports, and the camera listener stays on
+`127.0.0.1:8082`. Updates preserve the installed camera preference. Set
+`HONEYPRINT_CAMERA_ENABLED=true` in the installed app.env to enable it on an
+older deployment, or set it to `false` to skip the webcam stream check.
 
 To apply supported changes in the installed app.env:
 
@@ -213,8 +215,10 @@ sudo find /data/honeyprint/octoprint/active \
 ```
 
 `active/` is the growing current-day capture. `segments/` contains closed
-parts. `pcap/octoprint_week_N/` holds finalized daily files; `archives/`
-holds weekly archives. These folders are on the **new instance's separate
+parts. `pcap/octoprint_week_N/YYYY-MM-DD.pcap` holds each finalized UTC day.
+`archives/octoprint_week_N.tar.gz` holds each completed seven-day week, with
+Week 1 starting on the recorded deployment date in UTC. Updates retain that
+date and the existing evidence. These folders are on the **new instance's separate
 EBS volume**, not the Mac. Interactions and findings are under
 `/data/honeyprint/octoprint/interaction_logs/` as `events.sqlite3` and
 `analysis.sqlite3`. The dashboard downloads interactions; PCAP is copied
