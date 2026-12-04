@@ -1,0 +1,13 @@
+[Unit]
+Description=Enforce OctoPrint-only host network containment
+Wants=network-online.target
+After=network-online.target nftables.service
+Before=octoprint-app.service
+RequiresMountsFor=/data/honeyprint
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/honeyprint-octoprint/current
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -m deployment.aws.octoprint.host firewall
