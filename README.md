@@ -4,7 +4,7 @@ HoneyPrint is a proposed configuration-driven framework for additive manufacturi
 
 **Implementation status:** the local OctoPrint prototype now supports validated profiles, pinned deployment recipes, managed Virtual Printer startup, passive audit capture, normalized events, bounded queuing, transactional SQLite storage, verified readiness and graceful stop/restart. Read-only attachment supports state polling. A runnable custom HTTP adapter example, versioned extension SDK, rule findings, incremental local alert watcher and evidence dashboard with CSV export and log clearing are also implemented. Five manufacturing stages, simplified physical models and private G-code artifact retention are implemented for the custom example. A source-pinned upstream Klipper and Moonraker backend now runs compiled AVR firmware through SimulAVR, with verified MCU readiness, a bounded loopback JSON bridge, state observations and owned container cleanup. Pinned Mainsail assets, live native WebSocket subscriptions, command submission evidence and retained native G-code upload/download are implemented. Uploaded files can execute through Klipper virtual SD and report native print completion. The architecture below remains the full target framework.
 
-For the Klipper-only EC2 installation with independent packet capture and an authenticated analyst dashboard, see the [AWS deployment guide](KLIPPER_AWS_DEPLOYMENT_STEPS.md).
+For the Klipper-only EC2 installation with independent packet capture and a private analyst dashboard, see the [AWS deployment guide](KLIPPER_AWS_DEPLOYMENT_STEPS.md).
 
 ## One configuration and one honeypot URL
 
@@ -134,7 +134,6 @@ With the template settings, use these locations from the project folder:
 | --- | --- | --- |
 | Interaction events | `.honeyprint/quickstart/events.sqlite3` | Normalized web, API, console, upload, printer and lifecycle events; the CSV export comes from this evidence |
 | Analysis results | `.honeyprint/quickstart/analysis.sqlite3` | Rule findings and optional ML predictions derived from events |
-| Dashboard access records | `.honeyprint/quickstart/dashboard-auth/access.sqlite3` | Dashboard authentication and access records, separate from printer interaction evidence |
 | Retained uploads | `.honeyprint/quickstart/artifacts/<instance-id>/` | Framework-retained G-code; Klipper named copies are under that instance's `uploaded/` directory |
 | Klipper failure log | `.honeyprint/quickstart/klipper-failure.log` | Native logs copied when a managed Klipper runtime fails; this file may not exist after a healthy run |
 | OctoPrint native logs | `.honeyprint/quickstart/<instance-id>/logs/` | OctoPrint's own logs when that managed instance is used |
@@ -155,7 +154,7 @@ The analyst dashboard reads the databases at `http://127.0.0.1:8090` by default.
 | Weekly archives | `/data/honeyprint/klipper/archives/` |
 | Collector operational logs | `/data/honeyprint/klipper/collector_logs/` |
 
-The EC2 dashboard listens only on `127.0.0.1:8090` on the instance. Open it through the SSH or SSM port forwarding described in the [AWS deployment guide](KLIPPER_AWS_DEPLOYMENT_STEPS.md). S3 copies are optional and require the bucket configuration; the local evidence disk remains the primary location.
+The EC2 dashboard listens only on `127.0.0.1:8090` on the instance. Open it directly, without a dashboard login, through the SSH or SSM port forwarding described in the [AWS deployment guide](KLIPPER_AWS_DEPLOYMENT_STEPS.md). Keep TCP 8090 closed in the EC2 Security Group. S3 copies are optional and require the bucket configuration; the local evidence disk remains the primary location.
 
 - **Python 3.15 / incompatible OctoPrint:** use the current GitHub download and ensure Python 3.11–3.13 is installed. The current launcher picks a compatible interpreter and replaces only generated, incompatible environments.
 - **Port already in use:** stop the earlier HoneyPrint run. If a different app owns the port, change `HONEYPRINT_PORT` or `HONEYPRINT_DASHBOARD_PORT` in `.env`, save, and restart. The printed URL changes with the port.
