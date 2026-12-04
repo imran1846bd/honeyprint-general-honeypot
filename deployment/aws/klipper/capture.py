@@ -1,11 +1,14 @@
 """Capture on the host and split the unbuffered tcpdump stream by packet time."""
 from contextlib import suppress
 from datetime import date, datetime, timedelta
+import errno
+from hashlib import file_digest
 import logging
 import os
 from pathlib import Path
 import re
 import selectors
+import shutil
 import signal
 import struct
 import subprocess
@@ -106,9 +109,25 @@ class Splitter:
 
 
 def move_segment(root, path):
-    # Archive/merge workers only read segments. Rename publishes a closed file.
     target = root / 'segments' / path.name
-    os.link(path, target)
+    try:
+        os.link(path, target)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        # systemd can mount the two writable directories separately.
+        # Publish only after the complete copy is durable on the destination.
+        partial = target.with_name(f'.{target.name}.copying')
+        partial.unlink(missing_ok=True)
+        try:
+            with path.open('rb') as source, partial.open('xb') as destination:
+                shutil.copyfileobj(source, destination, 1024 * 1024)
+                os.fchmod(destination.fileno(), os.fstat(source.fileno()).st_mode & 0o777)
+                destination.flush()
+                os.fsync(destination.fileno())
+            os.link(partial, target)
+        finally:
+            partial.unlink(missing_ok=True)
     sync_dir(target.parent)
     path.unlink()
     sync_dir(path.parent)
@@ -119,8 +138,17 @@ def recover_active(root):
     for path in sorted((root / 'active').iterdir()):
         if SEGMENT.fullmatch(path.name) and path.is_file() and not path.is_symlink():
             target = root / 'segments' / path.name
-            if target.exists() and os.path.samefile(path, target):
+            if target.exists():
+                if target.is_symlink() or not target.is_file():
+                    raise FileExistsError(f'Unexpected capture segment: {target}')
+                if not os.path.samefile(path, target):
+                    with path.open('rb') as source, target.open('rb') as published:
+                        if file_digest(source, 'sha256').digest() != file_digest(published, 'sha256').digest():
+                            raise FileExistsError(f'Conflicting capture segment: {target}')
+                target.with_name(f'.{target.name}.copying').unlink(missing_ok=True)
+                sync_dir(target.parent)
                 path.unlink()
+                sync_dir(path.parent)
             else:
                 move_segment(root, path)
 
