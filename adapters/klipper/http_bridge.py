@@ -8,6 +8,7 @@ from hashlib import sha256
 import mimetypes
 from pathlib import Path
 import re
+import ssl
 import threading
 import tempfile
 import time
@@ -77,6 +78,17 @@ def browser_host(host_header, *, public=False):
     return '127.0.0.1'
 
 
+def browser_port(host_header, listener_port, *, public=False):
+    if not public or not host_header:
+        return listener_port
+    # AWS redirects port 80 at the network layer, preserving the Host authority.
+    authority = host_header.rsplit(']', 1)[-1] if host_header.startswith('[') else host_header
+    _, separator, port = authority.rpartition(':')
+    if separator:
+        return 80 if port == '80' else listener_port
+    return 80
+
+
 def native_reason(output):
     """Moonraker's own error message for a refused request, bounded for evidence."""
     try:
@@ -89,19 +101,44 @@ def native_reason(output):
 
 class BridgeServer(QuietHandlingMixin, ThreadingHTTPServer):
     daemon_threads=True
-    def __init__(self,*args):
+    def __init__(self,address,handler,*,listener=None,tls=None):
         self.stopping=threading.Event();self.audit_failed=False
         self.capacity=threading.BoundedSemaphore(16)
         self.clients={};self.lock=threading.Lock()
-        super().__init__(*args)
+        self.tls = tls
+        super().__init__(address, handler, bind_and_activate=listener is None)
+        if listener is not None:
+            self.socket.close()
+            self.socket = listener
+            try:
+                self.server_address = listener.getsockname()
+                if self.server_address != address:
+                    raise AdapterError('Unexpected inherited Klipper socket address')
+                self.server_name, self.server_port = self.server_address
+                self.server_activate()
+            except Exception:
+                listener.close()
+                raise
     def process_request(self,connection,address):
         if not self.capacity.acquire(blocking=False):
             self.shutdown_request(connection);return
         try: super().process_request(connection,address)
         except Exception: self.capacity.release();raise
     def process_request_thread(self,connection,address):
-        with self.lock: self.clients[connection]=threading.current_thread()
-        try: super().process_request_thread(connection,address)
+        try:
+            with self.lock:
+                if self.stopping.is_set():
+                    self.shutdown_request(connection)
+                    return
+                if self.tls:
+                    connection = self.tls.wrap_socket(connection, server_side=True, do_handshake_on_connect=False)
+                self.clients[connection] = threading.current_thread()
+            if self.tls:
+                connection.settimeout(5)
+                connection.do_handshake()
+            super().process_request_thread(connection,address)
+        except (OSError, ssl.SSLError):
+            self.shutdown_request(connection)
         finally:
             with self.lock: self.clients.pop(connection,None)
             self.capacity.release()
@@ -117,7 +154,7 @@ class BridgeServer(QuietHandlingMixin, ThreadingHTTPServer):
             raise AdapterError('Klipper bridge workers did not stop')
 
 
-def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_settings=None,printer_profile=None,control_token=None, host='127.0.0.1'):
+def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_settings=None,printer_profile=None,control_token=None, host='127.0.0.1', listener=None, tls=None):
     if host not in ('127.0.0.1', '0.0.0.0'):
         raise ValueError('Invalid Klipper listener host')
     from core.runtime_settings import resolve_settings
@@ -156,6 +193,23 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                 except Exception: pass
             super().send_error(code,message,explain)
         def log_message(self,*args): pass
+        def tls_proxy(self):
+            # Only the host's loopback nginx hop can mark an HTTPS request.
+            return (self.server.server_address[0] == '0.0.0.0'
+                    and self.client_address[0] == '127.0.0.1'
+                    and self.headers.get('X-HoneyPrint-TLS') == 'on')
+
+        def browser_peer(self):
+            if self.tls_proxy():
+                try:
+                    address = ipaddress.IPv4Address(self.headers['X-HoneyPrint-Client-IP'])
+                    port = int(self.headers['X-HoneyPrint-Client-Port'])
+                    if 1 <= port <= 65535:
+                        return str(address), port
+                except (ValueError, TypeError):
+                    pass
+            return self.client_address
+
         def internal(self):
             supplied=self.headers.get('X-HoneyPrint-Control') if self.headers else None
             return bool(control_token and isinstance(supplied,str) and hmac.compare_digest(supplied,control_token))
@@ -163,8 +217,8 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
             # A console command (already recorded as ssh/telnet/mqtt) is not a second web visit.
             if event.get('event_type') in ('http.request','printer.command') and self.internal(): return
             metadata = event.setdefault('metadata', {})
-            metadata.update(peer=str(self.client_address[0])[:64],
-                            peer_port=self.client_address[1], connection_id=self.connection_id)
+            peer, peer_port = self.browser_peer()
+            metadata.update(peer=str(peer)[:64], peer_port=peer_port, connection_id=self.connection_id)
             try:
                 if emit(event) is False: raise AdapterError('Evidence rejected')
             except Exception:
@@ -242,8 +296,12 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                     elif page:
                         route = 'asset'
                     if path=='/config.json':
+                        host_header = self.headers.get('Host')
+                        public = self.server.server_address[0] == '0.0.0.0'
                         output=json.dumps({'defaultLocale':'en','defaultMode':'dark','defaultTheme':'mainsail',
-                                           'hostname':browser_host(self.headers.get('Host'), public=self.server.server_address[0]=='0.0.0.0'),'port':self.server.server_port,'path':None,
+                                           'hostname':browser_host(host_header, public=public),
+                                           'port':443 if (self.server.tls or self.tls_proxy()) else browser_port(host_header, self.server.server_port, public=public),
+                                           'path':None,
                                            'instancesDB':'moonraker','instances':[]}).encode()
                         status=200
                     else:
@@ -404,4 +462,4 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                     metadata['route_fingerprint']=sha256(path.encode()).hexdigest()[:12]
                 self.record({'source':'klipper','event_type':'http.request','action':self.command,
                              'outcome':'observed','simulation':True,'metadata':metadata})
-    return BridgeServer((host,port),Handler)
+    return BridgeServer((host,port), Handler, listener=listener, tls=tls)
