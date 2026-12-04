@@ -94,9 +94,21 @@ systemctl is-active --quiet octoprint-https.service
 [[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/) == 200 ]]
 [[ $(ss -ltnH '( sport = :8090 )' | awk '{print $4}') == 127.0.0.1:8090 ]]
 [[ $(ss -ltnH '( sport = :8081 )' | awk '{print $4}') == 127.0.0.1:8081 ]]
-[[ $(ss -ltnH '( sport = :8082 )' | awk '{print $4}') == 127.0.0.1:8082 ]]
-python3 - <<'PY'
+.venv/bin/python - <<'PY'
 import http.client
+from pathlib import Path
+import subprocess
+from deployment.env_config import read_env
+
+settings = read_env(Path('/etc/honeyprint-octoprint/app.env'))
+listeners = subprocess.check_output(['ss', '-ltnH', '( sport = :8082 )'], text=True)
+addresses = [row.split()[3] for row in listeners.splitlines()]
+if any(address != '127.0.0.1:8082' for address in addresses):
+    raise SystemExit('OctoPrint webcam must listen on loopback.')
+if settings.get('HONEYPRINT_CAMERA_ENABLED', 'false').lower() != 'true':
+    raise SystemExit(0)
+if addresses != ['127.0.0.1:8082']:
+    raise SystemExit('OctoPrint webcam is enabled but its listener is missing on TCP 8082.')
 
 for port in (80, 8080):
     connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
