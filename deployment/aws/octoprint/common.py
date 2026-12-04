@@ -17,9 +17,9 @@ MOUNT = Path('/data/honeyprint')
 ROOT = MOUNT / 'octoprint'
 DIRECTORIES = ('state', 'active', 'segments', 'pcap', 'archives', 'interaction_logs',
                'collector_logs', 'analysis', 'upload_state')
-DECOY_PORTS = {'ssh': 22, 'mqtt': 1883, 'telnet': 23}
-DECOY_LISTEN_PORTS = {**DECOY_PORTS, 'ssh': 2223, 'telnet': 2323}
-ADMIN_PORTS = (8090, 2222)
+DECOY_PORTS = {'ssh': 2223, 'mqtt': 1883, 'telnet': 23}
+DECOY_LISTEN_PORTS = {**DECOY_PORTS, 'telnet': 2323}
+ADMIN_PORTS = (22, 8090, 2222)
 INTERFACE = r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}'
 IDENTIFIER = r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}'
 
@@ -160,20 +160,15 @@ def config(path=CONFIG):
         capture = cfg.get('capture')
         ports = capture.get('monitored_ports') if isinstance(capture, dict) else None
         if isinstance(ports, list) and all(type(port) is int for port in ports):
-            legacy = {DECOY_LISTEN_PORTS[name]: DECOY_PORTS[name] for name in ('ssh', 'telnet')}
-            capture['monitored_ports'] = list(dict.fromkeys(
-                legacy.get(port, port) for port in ports
-                if decoys.get('ssh') is True or port not in (22, 2223)))
-            excluded = capture.get('excluded_ports')
-            if decoys.get('ssh') is True and isinstance(excluded, list):
-                capture['excluded_ports'] = [port for port in excluded if port != 22]
+            legacy = {22: DECOY_PORTS['ssh'], DECOY_LISTEN_PORTS['telnet']: DECOY_PORTS['telnet']}
+            if any(port in legacy for port in ports):
+                capture['monitored_ports'] = list(dict.fromkeys(
+                    legacy.get(port, port) for port in ports if port != 22 or decoys.get('ssh') is True))
     return validate(cfg)
 
 
 def capture_filter(capture):
     excluded = sorted(set(capture['excluded_ports']) | set(ADMIN_PORTS))
-    if 22 not in capture['monitored_ports']:
-        excluded = sorted({22, *excluded})
 
     exclusions = [f'port {port}' for port in excluded]
     infrastructure = {'169.254.169.254/32', 'fd00:ec2::254/128', *capture['excluded_cidrs']}
