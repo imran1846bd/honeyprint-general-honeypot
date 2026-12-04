@@ -5,6 +5,8 @@ HoneyPrint is a configurable honeypot framework for additive manufacturing resea
 **Researcher:** Imran Hasan
 **Supervisor:** Efren Lopez Morales
 
+© 2026 Imran Hasan. Bundled third-party components retain their respective licenses.
+
 ## Run locally
 
 Use Python 3.11–3.13 and an internet connection for the first run.
