@@ -40,7 +40,7 @@ Open `http://127.0.0.1:18090/` and change the temporary dashboard password. The 
 If Git is absent, run `sudo apt-get update && sudo apt-get install -y git`. Clone the reviewed commit using your standard HTTPS or SSH authentication for the repository. Keep the working tree free of private data and unreviewed files because the bootstrap copies source as root.
 
 ```bash
-git clone https://github.com/imran1846bd/honeyprint-general-honeypot.git
+git clone --branch klipper --single-branch https://github.com/imran1846bd/honeyprint-general-honeypot.git
 cd honeyprint-general-honeypot
 lsblk -o NAME,PATH,SIZE,FSTYPE,MODEL,SERIAL,MOUNTPOINTS
 ```
