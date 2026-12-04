@@ -260,6 +260,15 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
         agent = request.headers.get('User-Agent')
         if isinstance(agent, str) and agent:
             metadata['user_agent'] = re.sub(r'[^\x20-\x7e]', '?', agent)[:160]
+        # The dedicated EC2 proxy replaces this header with the peer address.
+        # Treat the value as an observation, never as an authentication input.
+        forwarded = request.headers.get('X-HoneyPrint-Client-IP')
+        if forwarded and request.remote_addr in ('127.0.0.1', '::1'):
+            try:
+                from ipaddress import ip_address
+                metadata['client_ip'] = str(ip_address(forwarded))
+            except ValueError:
+                pass
         return metadata
 
     def gcode_queued(self, comm, phase, cmd, cmd_type, gcode, subcode=None, tags=None, *args, **kwargs):
