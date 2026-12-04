@@ -96,11 +96,30 @@ systemctl is-active --quiet octoprint-https.service
 [[ $(ss -ltnH '( sport = :8081 )' | awk '{print $4}') == 127.0.0.1:8081 ]]
 python3 - <<'PY'
 import socket
-from deployment.aws.octoprint.common import DECOY_PORTS, config
-for name, port in DECOY_PORTS.items():
-    if config()['decoys'][name]:
-        with socket.create_connection(('127.0.0.1', port), timeout=2):
-            print(f'{name} decoy ready on TCP {port}')
+from time import monotonic, sleep
+from deployment.aws.octoprint.common import DECOY_LISTEN_PORTS, DECOY_PORTS, config
+
+enabled = config()['decoys']
+pending = {name: port for name, port in DECOY_LISTEN_PORTS.items() if enabled[name]}
+deadline = monotonic() + 35
+while pending:
+    for name, port in list(pending.items()):
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=1):
+                pass
+            if DECOY_PORTS[name] != port:
+                with socket.create_connection(('127.0.0.1', DECOY_PORTS[name]), timeout=1):
+                    pass
+        except OSError:
+            continue
+        print(f'{name} decoy ready on TCP {DECOY_PORTS[name]}')
+        del pending[name]
+    if pending:
+        if monotonic() >= deadline:
+            services = ', '.join(f'{name} (listener {port}, service {DECOY_PORTS[name]})'
+                                 for name, port in pending.items())
+            raise SystemExit(f'Decoy readiness timed out: {services}. Review journalctl -u octoprint-app.')
+        sleep(1)
 PY
 systemctl is-active --quiet octoprint-monitor.service octoprint-app.service
 echo 'Capture, containment, OctoPrint virtual printer, and private dashboard verified.'
