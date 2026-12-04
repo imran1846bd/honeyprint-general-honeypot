@@ -1,0 +1,25 @@
+[Unit]
+Description=Verify and back up weekly OctoPrint evidence to private S3
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/data/honeyprint
+BindsTo=data-honeyprint.mount
+
+[Service]
+Type=oneshot
+User=hp-capture
+Group=hp-evidence
+WorkingDirectory=/opt/honeyprint-octoprint/current
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_V1_DISABLED=true
+ExecStart=/opt/honeyprint-octoprint/current/.venv/bin/python -m deployment.aws.octoprint.backup
+TimeoutStartSec=6h
+Nice=10
+IOSchedulingClass=idle
+UMask=0027
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectSystem=strict
+ReadWritePaths=/data/honeyprint/octoprint/state /data/honeyprint/octoprint/segments /data/honeyprint/octoprint/archives /data/honeyprint/octoprint/upload_state
+ProtectHome=yes
+PrivateTmp=yes
