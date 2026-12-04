@@ -24,6 +24,21 @@ Evidence:    <HONEYPRINT_RUNTIME_DIR>/events.sqlite3  (default path)
 
 One platform runs at a time in this flow. Changing `.env` takes effect after a restart; it does not replace a running instance automatically.
 
+## Run the GitHub clone directly on Ubuntu
+
+The ordinary `./run.sh` launcher keeps `.env` **inside the cloned project directory**. It copies `.env.example` there on the first run. Ubuntu has no Desktop directory requirement:
+
+```bash
+git clone --branch klipper --single-branch https://github.com/imran1846bd/honeyprint-general-honeypot.git
+cd honeyprint-general-honeypot
+cp -n .env.example .env
+nano .env                  # set HONEYPRINT_PLATFORM=klipper
+docker info                # Docker must already be running for Klipper
+./run.sh
+```
+
+Python 3.11–3.13 and its `venv` module are required. With the template settings, the Ubuntu files are `<clone>/.env`, `<clone>/.honeyprint/quickstart/events.sqlite3`, `<clone>/.honeyprint/quickstart/analysis.sqlite3`, and `<clone>/.honeyprint/quickstart/artifacts/`. Mainsail is on port 8084 and the analyst dashboard is on port 8090. The `HONEYPRINT_LOCAL_PCAP_DIR` setting is ignored on Ubuntu because local packet capture is macOS-only. To collect EC2 network packets on a separate EBS disk, follow the [AWS deployment guide](KLIPPER_AWS_DEPLOYMENT_STEPS.md) and its bootstrap workflow instead of relying on `./run.sh` alone; that workflow uses `/etc/honeyprint-klipper/app.env` and `/data/honeyprint/klipper/`.
+
 ## Download and run on macOS
 
 Follow these steps from a **new GitHub ZIP download**. Run the commands inside the extracted project folder, not inside the original developer folder.
@@ -124,7 +139,7 @@ With the template settings, use these locations from the project folder:
 | Klipper failure log | `.honeyprint/quickstart/klipper-failure.log` | Native logs copied when a managed Klipper runtime fails; this file may not exist after a healthy run |
 | OctoPrint native logs | `.honeyprint/quickstart/<instance-id>/logs/` | OctoPrint's own logs when that managed instance is used |
 | OctoPrint server console | `.honeyprint/quickstart/<instance-id>/server-console.log` | Managed OctoPrint process output |
-| Local Klipper packet capture (macOS) | `~/Desktop/HoneyPrintEvidence/klipper/` | PCAP segments, finalized days and weekly archives when local capture is enabled |
+| Local Klipper packet capture (macOS) | `.honeyprint/pcap-evidence/` | PCAP segments, finalized days and weekly archives when local capture is enabled |
 
 The analyst dashboard reads the databases at `http://127.0.0.1:8090` by default. It can download captured interactions as CSV; PCAP and platform-native logs remain separate files. The launcher prints the actual database paths and URLs after readiness. `HONEYPRINT_RUNTIME_DIR`, `HONEYPRINT_EVIDENCE_DB_NAME`, `HONEYPRINT_ANALYSIS_DB_NAME`, `HONEYPRINT_ARTIFACT_DIR` and `HONEYPRINT_LOCAL_PCAP_DIR` can change these destinations; existing data is not moved automatically. `.env` and runtime evidence are local and excluded from Git.
 
@@ -628,7 +643,7 @@ With Docker Desktop running and `HONEYPRINT_PLATFORM=klipper` selected in the lo
 
 For the Klipper companion services, set `HONEYPRINT_SSH_ENABLED=true`, `HONEYPRINT_TELNET_ENABLED=true`, and `HONEYPRINT_MQTT_ENABLED=true` in `.env`. Their local defaults are TCP 2223, 2323 and 1884. You may instead set the matching `_PORT` values to 22, 23 and 1883 with the matching `_HOST` values at `127.0.0.1`; on macOS the launcher uses sudo to reserve TCP 22 and 23. Packet capture includes enabled companion ports, and their interactions enter the shared evidence database.
 
-Set `HONEYPRINT_LOCAL_PCAP_DIR` in `.env` to choose the Mac packet evidence folder. The default is `~/Desktop/HoneyPrintEvidence/klipper/`. Open segments appear in `active/`; closed segments move to `segments/`. Finalized UTC dates and their SHA-256 checksums appear under `pcap/klipper_week_N/` once the maintenance job processes the completed period. Weekly `.tar.gz` files appear in `archives/` after seven UTC dates from the first capture. Maintenance runs while the launcher runs and catches up when restarted. The interaction dashboard remains separate from these packet files. Sleep, shutdown and time between runs can produce gaps.
+Set `HONEYPRINT_LOCAL_PCAP_DIR` in `.env` to choose the Mac packet evidence folder. The template defaults to `.honeyprint/pcap-evidence/` inside the project. Open segments appear in `active/`; closed segments move to `segments/`. Finalized UTC dates and their SHA-256 checksums appear under `pcap/klipper_week_N/` once the maintenance job processes the completed period. Weekly `.tar.gz` files appear in `archives/` after seven UTC dates from the first capture. Maintenance runs while the launcher runs and catches up when restarted. The interaction dashboard remains separate from these packet files. Sleep, shutdown and time between runs can produce gaps.
 
 Press Ctrl+C or close the launcher terminal to stop and save the active capture. To run Klipper without packet capture, use `HONEYPRINT_LOCAL_PCAP=0 ./run.sh`.
 
