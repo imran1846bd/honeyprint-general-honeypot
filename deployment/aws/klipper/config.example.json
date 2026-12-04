@@ -3,7 +3,7 @@
   "capture": {
     "interface": "auto",
     "mode": "service_ports",
-    "snaplen": 128,
+    "snaplen": 96,
     "buffer_kib": 4096,
     "monitored_ports": [80, 443, 8080, 2223, 1883, 23],
     "excluded_ports": [22, 8090, 2222],
