@@ -69,10 +69,46 @@ for attempt in {1..90}; do
     fi
     sleep 1
 done
-mainsail=$(curl --noproxy '*' --max-time 5 -fsS http://127.0.0.1:8080/)
+for port in 80 8080; do
+    mainsail=$(curl --noproxy '*' --max-time 5 -fsS "http://127.0.0.1:$port/")
+    grep -qi mainsail <<< "$mainsail"
+    curl --noproxy '*' --max-time 5 -fsS "http://127.0.0.1:$port/config.json" |
+        python3 -c 'import json,sys; assert json.load(sys.stdin)["port"] == int(sys.argv[1])' "$port"
+    curl --noproxy '*' --max-time 5 -fsS "http://127.0.0.1:$port/server/info" |
+        python3 -c 'import json,sys; assert json.load(sys.stdin)["result"]["klippy_state"] == "ready"'
+done
+pin=$(openssl x509 -in /etc/honeyprint-klipper/tls/server.crt -pubkey -noout |
+    openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)
+# Verify the provisioned key over localhost even when its certificate is for the public IP.
+https=(curl --noproxy '*' --max-time 5 --insecure --pinnedpubkey "sha256//$pin" -fsS)
+mainsail=$("${https[@]}" https://127.0.0.1/)
 grep -qi mainsail <<< "$mainsail"
+"${https[@]}" https://127.0.0.1/config.json |
+    python3 -c 'import json,sys; assert json.load(sys.stdin)["port"] == 443'
+"${https[@]}" https://127.0.0.1/server/info |
+    python3 -c 'import json,sys; assert json.load(sys.stdin)["result"]["klippy_state"] == "ready"'
+systemctl is-active --quiet klipper-https.service
 [[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/api/events) == 401 ]]
 [[ $(ss -ltnH '( sport = :8090 )' | awk '{print $4}') == 127.0.0.1:8090 ]]
+python3 - <<'PY_SERVICES'
+import socket
+import time
+from deployment.aws.klipper.common import DECOY_PORTS, config
+
+enabled = config()['decoys']
+for service, port in DECOY_PORTS.items():
+    if not enabled[service]:
+        continue
+    for attempt in range(40):
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=1):
+                break
+        except OSError:
+            if attempt == 39:
+                raise SystemExit(f'{service} decoy did not listen on TCP {port}')
+            time.sleep(0.25)
+    print(f'{service} decoy ready on TCP {port}')
+PY_SERVICES
 mapfile -t containers < <("${engine[@]}" ps --filter 'label=org.honeyprint.owner' --format '{{.ID}}')
 [[ ${#containers[@]} == 1 ]]
 "${engine[@]}" inspect --format '{{json .HostConfig}}' "${containers[0]}" | python3 -c '
