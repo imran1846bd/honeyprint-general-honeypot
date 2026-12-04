@@ -1,10 +1,10 @@
 # Klipper AWS implementation status
 
-The repository now includes the single-instance bootstrap, alternate capture filters, volume guard, immutable daily and weekly evidence, automatic S3 verification, private dashboard authentication and operator commands. The AWS path adds a separate rootless Docker daemon and kernel egress rules. The normal local Klipper launch still uses its original loopback listener and internal container network. The optional dashboard integration leaves local OctoPrint and Custom routes and defaults intact.
+The repository now includes the single-instance bootstrap, alternate capture filters, volume guard, immutable daily and weekly evidence, automatic S3 verification, private loopback dashboard access and operator commands. The AWS path adds a separate rootless Docker daemon and kernel egress rules. The normal local Klipper launch still uses its original loopback listener and internal container network. The optional dashboard integration leaves local OctoPrint and Custom routes and defaults intact.
 
 ## What was checked locally
 
-- Seven Ubuntu 24.04 tests cover deployment identity, missing mount handling, pressure thresholds, external browser host configuration, daily rotation with restart recovery, actual PCAP merge and validation, archive integrity, mocked S3 retry and deduplication, protected dashboard access, credential persistence, CSRF and session expiry.
+- Seven Ubuntu 24.04 tests cover deployment identity, missing mount handling, pressure thresholds, external browser host configuration, daily rotation with restart recovery, actual PCAP merge and validation, archive integrity, mocked S3 retry and deduplication, loopback dashboard access and CSRF checks.
 - An isolated two-container Ubuntu test captured actual HTTP on 8080, identifiable test traffic on 22 and 1883, and an RST after stopping the HTTP listener. Its PCAP excluded port 8090. Additional checks compiled the broad filter, verified kernel nftables restrictions for the workload UID, and captured a valid empty PCAP as an unprivileged user with only CAP_NET_RAW.
 - ShellCheck passed for the deployment and test scripts. Ubuntu systemd verified the unit definitions and calendar expressions. This was static unit validation, not an EC2 systemd boot.
 - The 26 existing focused checks passed with their matching image settings. The Docker-backed Klipper frontend and runtime checks exercised native interface behavior, upload, print, WebSocket and cleanup. A separate actual launcher smoke test reached Klipper ready and shut down cleanly using the new no-network container setting.
@@ -35,7 +35,7 @@ The accelerated tests supply dates directly to the splitter and finalizer. The i
 | --- | --- |
 | `deployment/aws/klipper/bootstrap.sh`, `host.py`, `common.py`, `config.example.json` | EC2 installation, EBS and ENI validation, persistent configuration and containment |
 | `deployment/aws/klipper/capture.py`, `evidence.py`, `backup.py` | Host capture, daily finalization, archive integrity and private S3 verification |
-| `deployment/aws/klipper/admin.py`, `monitor.py`, `dashboard/server.py` | Authenticated dashboard integration and cached network evidence views |
+| `deployment/aws/klipper/monitor.py`, `dashboard/server.py` | Private dashboard integration and cached network evidence views |
 | `deployment/aws/klipper/systemd/` and the adjacent operation scripts | Boot, independent service management, recovery and scheduled tasks |
 | `deployment/aws/klipper/*policy.example.json` | Deployment-scoped IAM access and TLS-only bucket policy |
 | `adapters/klipper/adapter.py`, `adapters/klipper/http_bridge.py`, `deployment/klipper_environment.py` | Opt-in public Klipper listener, browser origin and correlation metadata, isolated simulator network |
