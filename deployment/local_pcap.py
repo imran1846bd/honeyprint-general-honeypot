@@ -15,7 +15,7 @@ from deployment.aws.klipper.common import DIRECTORIES, config, initialize, lock
 from deployment.aws.klipper.evidence import final_day, inspect_pcap, maintain
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_EVIDENCE = Path.home() / 'Desktop' / 'HoneyPrintEvidence' / 'klipper'
+DEFAULT_EVIDENCE = ROOT / '.honeyprint' / 'pcap-evidence'
 
 
 def packet_records(path, expected):
