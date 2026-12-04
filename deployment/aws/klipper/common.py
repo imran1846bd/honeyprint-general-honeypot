@@ -17,8 +17,9 @@ MOUNT = Path('/data/honeyprint')
 ROOT = MOUNT / 'klipper'
 DIRECTORIES = ('state', 'active', 'segments', 'pcap', 'archives', 'interaction_logs',
                'collector_logs', 'analysis', 'upload_state')
-SERVICE_PORTS = (8080, 22, 1883, 8883, 7125)
-ADMIN_PORTS = (8090, 2222)
+DECOY_PORTS = {'ssh': 2223, 'mqtt': 1883, 'telnet': 23}
+DECOY_LISTEN_PORTS = {**DECOY_PORTS, 'telnet': 2323}
+ADMIN_PORTS = (22, 8090, 2222)
 INTERFACE = r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}'
 IDENTIFIER = r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}'
 
@@ -126,10 +127,10 @@ def validate(cfg):
     if not integer(storage['retention_days'], 0, 3650) or 0 < storage['retention_days'] < 14:
         raise ValueError('Retention must be disabled (0) or at least 14 days')
     decoys = cfg['decoys']
-    check(decoys, ('ssh', 'mqtt'))
+    check(decoys, DECOY_PORTS)
     if any(type(value) is not bool for value in decoys.values()):
         raise ValueError('Decoy settings must be booleans')
-    if decoys['ssh'] and 22 not in monitored or decoys['mqtt'] and 1883 not in monitored:
+    if any(decoys[name] and port not in monitored for name, port in DECOY_PORTS.items()):
         raise ValueError('Enabled decoy ports must be monitored')
     s3 = cfg['s3']
     check(s3, ('bucket', 'region', 'prefix', 'encryption', 'kms_key_id', 'retry_seconds'))
@@ -152,12 +153,23 @@ def validate(cfg):
 
 
 def config(path=CONFIG):
-    return validate(json.loads(path.read_text()))
+    cfg = json.loads(path.read_text())
+    decoys = cfg.get('decoys') if isinstance(cfg, dict) else None
+    if isinstance(decoys, dict):
+        decoys.setdefault('telnet', False)
+        capture = cfg.get('capture')
+        ports = capture.get('monitored_ports') if isinstance(capture, dict) else None
+        if isinstance(ports, list) and all(type(port) is int for port in ports):
+            legacy = {22: DECOY_PORTS['ssh'], DECOY_LISTEN_PORTS['telnet']: DECOY_PORTS['telnet']}
+            if any(port in legacy for port in ports):
+                capture['monitored_ports'] = list(dict.fromkeys(
+                    legacy.get(port, port) for port in ports if port != 22 or decoys.get('ssh') is True))
+    return validate(cfg)
 
 
 def capture_filter(capture):
     excluded = sorted(set(capture['excluded_ports']) | set(ADMIN_PORTS))
-    # Break out the SSH decoy from administrative SSH (relocated or disabled).
+
     exclusions = [f'port {port}' for port in excluded]
     infrastructure = {'169.254.169.254/32', 'fd00:ec2::254/128', *capture['excluded_cidrs']}
     exclusions.extend(('ip6' if ':' in net else 'ip') + f' net {ipaddress.ip_network(net)}'
