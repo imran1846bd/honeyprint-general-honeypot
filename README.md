@@ -2,11 +2,6 @@
 
 HoneyPrint is a configurable honeypot framework for additive manufacturing research.
 
-**Researcher:** Imran Hasan
-**Supervisor:** Efren Lopez Morales
-
-© 2026 Imran Hasan. Bundled third-party components retain their respective licenses.
-
 ## Run locally
 
 Use Python 3.11–3.13 and an internet connection for the first run.
@@ -73,3 +68,10 @@ Press Ctrl+C to end capture, then run `sudo tcpdump -nn -r "$PCAP" -c 20` to rea
 | Klipper | [Klipper EC2 setup](https://github.com/imran1846bd/honeyprint-general-honeypot/blob/klipper/KLIPPER_AWS_DEPLOYMENT_STEPS.md) |
 
 The EC2 collector stores evidence under `/data/honeyprint/<platform>/`. Check `state/collector.json` for the active filter and status. Live captures go to `active/`, finalized UTC days to `pcap/<platform>_week_N/`, and weekly archives to `archives/`.
+
+## Research team
+
+- **Imran Hasan**, researcher, New Mexico State University.
+- **Efrén López-Morales**, supervisor, Assistant Professor, Department of Computer Science, New Mexico State University.
+
+© 2026 Imran Hasan and Efrén López-Morales. Bundled third-party components retain their respective licenses.
