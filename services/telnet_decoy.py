@@ -112,7 +112,7 @@ def read_line(client, limit, echo, line_state):
                 overflow = True
 
 
-def serve(host, port, username, password, database, instance_id, platform, ready_file=None, control=None):
+def serve(host, port, username, password, database, instance_id, platform, ready_file=None, control=None, *, listener_fd=None):
     stop = threading.Event()
     active = set()
     active_lock = threading.Lock()
@@ -127,9 +127,16 @@ def serve(host, port, username, password, database, instance_id, platform, ready
                 instance_id=instance_id, platform=platform)
             storage.write_batch([event])
 
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((host, port))
+        if listener_fd is None:
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((host, port))
+        else:
+            listener = socket.socket(fileno=listener_fd)
+            listener.set_inheritable(False)
+            if listener.getsockname() != (host, port):
+                listener.close()
+                raise ValueError('Unexpected inherited Telnet listener address')
         listener.listen(32)
         listener.settimeout(0.5)
 
@@ -280,6 +287,7 @@ def main(argv=None):
     parser.add_argument('--instance-id', required=True)
     parser.add_argument('--platform', required=True)
     parser.add_argument('--ready-file', type=Path)
+    parser.add_argument('--listener-fd', type=int, help=argparse.SUPPRESS)
     parser.add_argument('--control-port', type=int)
     parser.add_argument('--runtime-dir', type=Path)
     args = parser.parse_args(argv)
@@ -289,7 +297,7 @@ def main(argv=None):
         parser.error('Telnet credentials are missing')
     control = PrinterControl(args.platform, args.control_port, args.runtime_dir, args.instance_id) if args.control_port else None
     serve(args.host, args.port, username, password, args.database,
-          args.instance_id, args.platform, args.ready_file, control)
+          args.instance_id, args.platform, args.ready_file, control, listener_fd=args.listener_fd)
 
 
 if __name__ == '__main__':
