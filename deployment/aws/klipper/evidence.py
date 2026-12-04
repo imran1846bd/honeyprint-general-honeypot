@@ -147,7 +147,7 @@ def eligible(day, wall):
     return wall >= datetime.combine(day + timedelta(days=1), clock_time(), UTC) + CLOSED_DELAY
 
 
-def final_day(root, day, start, deployment_id):
+def final_day(root, day, start, deployment_id, *, inspect=checked_pcap, merge=None, analyze=statistics):
     tag = day.isoformat()
     result = root / 'pcap' / f'klipper_week_{week_for(day, start)}'
     result.mkdir(exist_ok=True)
@@ -168,7 +168,7 @@ def final_day(root, day, start, deployment_id):
     bad, good = [], []
     for segment in segments:
         try:
-            good.append((segment, checked_pcap(segment)))
+            good.append((segment, inspect(segment)))
         except (ValueError, subprocess.CalledProcessError):
             bad.append(segment.name)
     record = {'date': tag, 'segments': [path.name for path in segments], 'invalid_segments': bad}
@@ -176,17 +176,20 @@ def final_day(root, day, start, deployment_id):
         if shutil.disk_usage(root).free < sum(info['bytes_on_disk'] for _, info in good) + 8 * HASH_BLOCK:
             raise OSError(f'Insufficient disk space to merge {tag}')
         with temporary_file(result) as temp:
-            run('mergecap', '-F', 'pcap', '-w', str(temp), *(str(path) for path, _ in good), timeout=1800)
-            merged = checked_pcap(temp)
+            if merge is None:
+                run('mergecap', '-F', 'pcap', '-w', str(temp), *(str(path) for path, _ in good), timeout=1800)
+            else:
+                merge(temp, good)
+            merged = inspect(temp)
             if any(merged[field] != sum(info[field] for _, info in good) for field in ('packets', 'captured_bytes')):
                 raise RuntimeError(f'Merged PCAP totals differ from source segments for {tag}')
             publish_file(temp, destination)
     elif len(good) == 1 and not destination.exists():
         publish_file(good[0][0], destination)
     if destination.exists():
-        record.update(checked_pcap(destination), sha256=sha256(destination))
+        record.update(inspect(destination), sha256=sha256(destination))
         try:
-            record['statistics'] = statistics(destination, deployment_id)
+            record['statistics'] = analyze(destination, deployment_id) if analyze else None
         except (RuntimeError, OSError) as error:
             record['statistics'] = None
             logging.warning('Protocol analysis unavailable for %s: %s', tag, error)
@@ -376,7 +379,7 @@ def publish_summary(root, cfg, identity, today, current_time, history):
         'updated_at': timestamp()})
 
 
-def maintain(root, cfg, *, wall=None):
+def maintain(root, cfg, *, wall=None, finalize=final_day):
     wall = wall or now()
     identity = read_json(root / 'deployment.json')
     start = date.fromisoformat(identity['start_date'])
@@ -391,7 +394,7 @@ def maintain(root, cfg, *, wall=None):
                 if SEGMENT.fullmatch(path.name)}
     for day in sorted(all_days):
         if start <= day and eligible(day, wall):
-            final_day(root, day, start, identity['deployment_id'])
+            finalize(root, day, start, identity['deployment_id'])
     history = collector_history(root)
     for week in range(1, week_for(today, start)):
         days = week_dates(week, start)
