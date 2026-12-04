@@ -593,6 +593,16 @@ main(registry=registry)
 
 `MyAdapter` must be imported by your trusted startup code and implement the platform contract. The manifest preflights version, identifiers and collisions before registration. Factories are not executed during registration. The `.env` custom entry path now supports an owned local HTTP server without SDK registration. There is no network code-upload/import endpoint or sandbox for arbitrary Python packages.
 
+### Capture local Klipper network traffic on macOS
+
+With Docker Desktop running and `HONEYPRINT_PLATFORM=klipper` selected in the local `.env`, start `./run.sh` in a terminal. Enter your Mac password when `sudo` asks for permission to run `tcpdump`. With the web port set to 8080, the Mac launcher also starts loopback HTTP on 80 and HTTPS on 443. The printed startup line lists all three URLs. Packet capture includes all three; dashboard traffic stays on 8090. The HTTPS listener uses a self-signed localhost certificate in `.honeyprint/local-tls`. To run only the configured web port, set `HONEYPRINT_LOCAL_STANDARD_PORTS=0` when starting the launcher. Other platforms continue to use their existing launcher behavior.
+
+For the Klipper companion services, set `HONEYPRINT_SSH_ENABLED=true`, `HONEYPRINT_TELNET_ENABLED=true`, and `HONEYPRINT_MQTT_ENABLED=true` in `.env`. Set the matching `_PORT` values to 22, 23, and 1883 and the matching `_HOST` values to `127.0.0.1`. The launcher uses sudo to reserve TCP 22 and 23, and captures the configured ports of enabled companions. Their interactions also go to the shared evidence database.
+
+Set `HONEYPRINT_LOCAL_PCAP_DIR` in `.env` to choose the Mac packet evidence folder. The default is `~/Desktop/HoneyPrintEvidence/klipper/`. Open segments appear in `active/`; closed segments move to `segments/`. Finalized UTC dates and their SHA-256 checksums appear under `pcap/klipper_week_N/` once the maintenance job processes the completed period. Weekly `.tar.gz` files appear in `archives/` after seven UTC dates from the first capture. Maintenance runs while the launcher runs and catches up when restarted. The interaction dashboard remains separate from these packet files. Sleep, shutdown and time between runs can produce gaps.
+
+Press Ctrl+C or close the launcher terminal to stop and save the active capture. To run Klipper without packet capture, use `HONEYPRINT_LOCAL_PCAP=0 ./run.sh`.
+
 ### Explore evidence and local rule alerts
 
 For the default launcher, the analyst dashboard starts with the honeypot. Open `http://127.0.0.1:8090`; its databases are `.honeyprint/quickstart/events.sqlite3` and `.honeyprint/quickstart/analysis.sqlite3`. For a manually launched core instance, start the analysis watcher and dashboard with that instance's actual runtime paths:
