@@ -4,7 +4,7 @@ HoneyPrint is a proposed configuration-driven framework for additive manufacturi
 
 **Implementation status:** the local OctoPrint prototype now supports validated profiles, pinned deployment recipes, managed Virtual Printer startup, passive audit capture, normalized events, bounded queuing, transactional SQLite storage, verified readiness and graceful stop/restart. Read-only attachment supports state polling. A runnable custom HTTP adapter example, versioned extension SDK, rule findings, incremental local alert watcher and evidence dashboard with CSV export and log clearing are also implemented. Five manufacturing stages, simplified physical models and private G-code artifact retention are implemented for the custom example. A source-pinned upstream Klipper and Moonraker backend now runs compiled AVR firmware through SimulAVR, with verified MCU readiness, a bounded loopback JSON bridge, state observations and owned container cleanup. Pinned Mainsail assets, live native WebSocket subscriptions, command submission evidence and retained native G-code upload/download are implemented. Uploaded files can execute through Klipper virtual SD and report native print completion. The architecture below remains the full target framework.
 
-For the Klipper-only EC2 installation with independent packet capture and a private analyst dashboard, see the [AWS deployment guide](KLIPPER_AWS_DEPLOYMENT_STEPS.md).
+For EC2 installations with independent packet capture and a private analyst dashboard, use the [Klipper AWS guide](KLIPPER_AWS_DEPLOYMENT_STEPS.md) or the [native OctoPrint AWS guide](OCTOPRINT_AWS_DEPLOYMENT_STEPS.md). Each has its own branch, bootstrap and evidence path.
 
 ## One configuration and one honeypot URL
 
@@ -37,7 +37,7 @@ docker info                # Docker must already be running for Klipper
 ./run.sh
 ```
 
-Python 3.11–3.13 and its `venv` module are required. With the template settings, the Ubuntu files are `<clone>/.env`, `<clone>/.honeyprint/quickstart/events.sqlite3`, `<clone>/.honeyprint/quickstart/analysis.sqlite3`, and `<clone>/.honeyprint/quickstart/artifacts/`. Mainsail is on port 8084 and the analyst dashboard is on port 8090. The `HONEYPRINT_LOCAL_PCAP_DIR` setting is ignored on Ubuntu because local packet capture is macOS-only. To collect EC2 network packets on a separate EBS disk, follow the [AWS deployment guide](KLIPPER_AWS_DEPLOYMENT_STEPS.md) and its bootstrap workflow instead of relying on `./run.sh` alone; that workflow uses `/etc/honeyprint-klipper/app.env` and `/data/honeyprint/klipper/`.
+Python 3.11–3.13 and its `venv` module are required. With the template settings, the Ubuntu files are `<clone>/.env`, `<clone>/.honeyprint/quickstart/events.sqlite3`, `<clone>/.honeyprint/quickstart/analysis.sqlite3`, and `<clone>/.honeyprint/quickstart/artifacts/`. The `HONEYPRINT_LOCAL_PCAP_DIR` setting is ignored on Ubuntu because local packet capture is macOS-only. To collect EC2 network packets on a separate EBS disk, follow a platform-specific bootstrap guide instead of relying on `./run.sh` alone: [Klipper](KLIPPER_AWS_DEPLOYMENT_STEPS.md) uses `/etc/honeyprint-klipper/app.env` and `/data/honeyprint/klipper/`; [native OctoPrint](OCTOPRINT_AWS_DEPLOYMENT_STEPS.md) uses `/etc/honeyprint-octoprint/app.env` and `/data/honeyprint/octoprint/`.
 
 ## Download and run on macOS
 
