@@ -258,6 +258,47 @@ The repository includes `models/HoneyPrint_ATTACK_Model_v10.zip`, and `.env.exam
 
 The **AM process mapping** column uses explicit event and route rules. The v10 classifier proposes ATT&CK technique IDs; low-confidence or unsupported event types use transparent classification rules. A rule detection is never shown as something milder: if the rule finds a more severe technique (for example a temperature outside the safe range, T1565), the rule's technique is kept even when the model is confident. Sending the same file content again does not count as a new version. Routine honeypot use is mapped to its closest observable technique, which does not establish attacker intent. The model was trained on controlled scenarios, so its confidence is not proof of an attack. Keep new private models and runtime evidence under `.honeyprint/`; only the reviewed starter model is bundled. Stop the current run with Ctrl-C before replacing the model or changing this setting.
 
+## Packet capture (PCAP)
+
+The general `./run.sh` launcher records application interactions in
+`events.sqlite3`. For a local experiment that also needs packets, start
+`tcpdump` separately from the project directory in a second terminal.
+Use `lo0` on macOS or `lo` on Linux. The example captures both directions
+on the default web port and the optional console ports. Replace the port
+numbers if you change them in `.env`.
+
+```bash
+mkdir -p .honeyprint/pcap
+CAPTURE_IFACE=lo0  # Use lo on Linux
+PCAP=".honeyprint/pcap/local-$(date -u +%Y%m%dT%H%M%SZ).pcap"
+
+sudo tcpdump -i "$CAPTURE_IFACE" -nn -s 128 -U -w "$PCAP" \
+  'tcp and (port 8084 or port 2223 or port 2323 or port 1884)'
+```
+
+Interact with your local honeypot, then press Ctrl-C in the capture terminal.
+Run the following in that same terminal to check the file and read a packet summary:
+
+```bash
+ls -lh "$PCAP"
+sudo tcpdump -nn -r "$PCAP" -c 20
+```
+
+The 128-byte snapshot limit reduces storage by retaining only the first
+128 bytes of each matching packet. Packet counts are unaffected by this
+limit. Use the PCAP for endpoints, timings and TCP flags, and the interaction
+database for application events. HTTPS contents remain encrypted in the
+capture.
+
+The OctoPrint and Klipper EC2 branches provide a separate systemd collector
+on the instance's external network interface. Their current templates also
+use a 128-byte limit. On EC2, check the running filter, selected ports and
+status in `/data/honeyprint/<platform>/state/collector.json`. Active PCAPs
+are written to `active/`, closed parts go to `segments/`, and finalized UTC
+days go to `pcap/<platform>_week_N/YYYY-MM-DD.pcap` under the same evidence
+root. Completed weeks are archived in `archives/`. See the platform
+deployment guides above for installation and download commands.
+
 ## Profiles and advanced configuration
 
 `HONEYPRINT_PROFILE`, `HONEYPRINT_WIDTH`, `HONEYPRINT_DEPTH`, `HONEYPRINT_HEIGHT`, `HONEYPRINT_NOZZLE` and `HONEYPRINT_HEATED_BED` configure validated printer profile values. The common template supplies explicit geometry defaults (220 × 220 × 250 mm, 0.4 mm nozzle, heated bed). Blank geometry values remain supported to inherit a selected profile. Current profiles describe single-extruder rectangular geometry; new motion/thermal/sensor models are not introduced by these controls.
