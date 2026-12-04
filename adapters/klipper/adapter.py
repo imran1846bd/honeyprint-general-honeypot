@@ -7,6 +7,8 @@ import json
 import math
 import os
 import re
+import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -65,6 +67,8 @@ class KlipperAdapter(PlatformAdapter):
         self.was_ready = False
         self.server = None
         self.server_thread = None
+        self.web_aliases = []
+        self.web_alias_threads = []
         self.sink = None
         self.recovering_since = None
         self.restarts = []
@@ -117,8 +121,25 @@ class KlipperAdapter(PlatformAdapter):
             descriptor = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(descriptor, 'w') as handle:
                 handle.write(control_token)
-            self.server = create_bridge(self.environment, plan["config"]["services"]["web_port"], lambda event: self.sink(event) if self.sink else None, artifacts=self.artifacts, frontend=self.frontend, common_settings=self.settings, printer_profile=self.profile, control_token=control_token,
-                                        host=os.environ.get('HONEYPRINT_KLIPPER_WEB_HOST', '127.0.0.1'))
+            emit = lambda event: self.sink(event) if self.sink else None
+            bridge_options = dict(artifacts=self.artifacts, frontend=self.frontend, common_settings=self.settings,
+                                  printer_profile=self.profile, control_token=control_token)
+            self.server = create_bridge(self.environment, plan['config']['services']['web_port'], emit,
+                                        host=os.environ.get('HONEYPRINT_KLIPPER_WEB_HOST', '127.0.0.1'),
+                                        **bridge_options)
+            descriptor_list = os.environ.pop('_HONEYPRINT_MAC_WEB_FDS', '')
+            if descriptor_list:
+                from deployment.local_web import WEB_PORTS
+                descriptors = [int(fd) for fd in descriptor_list.split(',')]
+                tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                tls.minimum_version = ssl.TLSVersion.TLSv1_2
+                tls.load_cert_chain(os.environ.pop('_HONEYPRINT_MAC_WEB_CERT'),
+                                    os.environ.pop('_HONEYPRINT_MAC_WEB_KEY'))
+                for port, fd in zip(WEB_PORTS, descriptors, strict=True):
+                    listener = socket.socket(fileno=fd)
+                    listener.set_inheritable(False)
+                    self.web_aliases.append(create_bridge(self.environment, port, emit, listener=listener,
+                                                         tls=tls if port == 443 else None, **bridge_options))
         except Exception:
             self.environment.stop()
             raise AdapterError("Klipper API bridge could not bind") from None
@@ -193,7 +214,7 @@ class KlipperAdapter(PlatformAdapter):
             raise AdapterError('Unknown Klipper handle')
         if self.observer_error:
             return self._unhealthy(self.observer_error)
-        if self.server and self.server.audit_failed:
+        if any(server.audit_failed for server in [self.server, *self.web_aliases] if server is not None):
             return self._unhealthy('API audit events could not be queued')
         try:
             if not instance.running():
@@ -367,6 +388,10 @@ class KlipperAdapter(PlatformAdapter):
         self.sink = sink
         self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.server_thread.start()
+        for server in self.web_aliases:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.web_alias_threads.append(thread)
         def poll():
             previous = None
             previous_job = None
@@ -426,6 +451,13 @@ class KlipperAdapter(PlatformAdapter):
         if not owned_only or instance is not self.environment:
             raise AdapterError('Klipper cleanup requires its owned handle')
         self.stopped.set()
+        for server, thread in zip(self.web_aliases, self.web_alias_threads):
+            server.shutdown()
+            thread.join(10)
+        for server in self.web_aliases:
+            server.server_close()
+        self.web_aliases.clear()
+        self.web_alias_threads.clear()
         if self.server is not None:
             if self.server_thread is not None:
                 self.server.shutdown()
