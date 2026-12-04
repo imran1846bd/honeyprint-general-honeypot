@@ -1,0 +1,26 @@
+[Unit]
+Description=Finalize and archive completed UTC OctoPrint evidence
+RequiresMountsFor=/data/honeyprint
+BindsTo=data-honeyprint.mount
+
+[Service]
+Type=oneshot
+User=hp-capture
+Group=hp-evidence
+WorkingDirectory=/opt/honeyprint-octoprint/current
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TZ=UTC
+ExecStart=/opt/honeyprint-octoprint/current/.venv/bin/python -m deployment.aws.octoprint.evidence
+TimeoutStartSec=6h
+Nice=12
+IOSchedulingClass=idle
+CPUWeight=25
+MemoryHigh=700M
+MemoryMax=1200M
+UMask=0027
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ReadWritePaths=/data/honeyprint/octoprint/state /data/honeyprint/octoprint/analysis /data/honeyprint/octoprint/pcap /data/honeyprint/octoprint/archives /data/honeyprint/octoprint/upload_state
+ProtectHome=yes
+PrivateTmp=yes
