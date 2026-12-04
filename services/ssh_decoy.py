@@ -123,7 +123,7 @@ def host_key(path):
     return key
 
 
-def serve(host, port, username, password, database, instance_id, platform, key_path, ready_file=None, control=None):
+def serve(host, port, username, password, database, instance_id, platform, key_path, ready_file=None, control=None, *, listener_fd=None):
     stop = threading.Event()
     active = set()
     active_lock = threading.Lock()
@@ -137,9 +137,16 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
             storage.write_batch([event])
 
         key = host_key(key_path)
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((host, port))
+        if listener_fd is None:
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((host, port))
+        else:
+            listener = socket.socket(fileno=listener_fd)
+            listener.set_inheritable(False)
+            if listener.getsockname() != (host, port):
+                listener.close()
+                raise ValueError('Unexpected inherited SSH listener address')
         listener.listen(32)
         listener.settimeout(0.5)
 
@@ -221,7 +228,7 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
                         buffer = bytearray()
                         upload_name = None
                         upload_lines = bytearray()
-                        while not stop.is_set() and transport.is_active():
+                        while not stop.is_set() and transport.is_active() and not channel.closed:
                             try:
                                 data = channel.recv(1024)
                             except socket.timeout:
@@ -264,10 +271,12 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
                                         else:
                                             channel.sendall(b'\r\nUse upload NAME.gcode\r\n' + PROMPT)
                                         continue
-                                    reply, _, should_exit = response(command, control)
+                                    reply, code, should_exit = response(command, control)
                                     channel.sendall(b'\r\n' + reply)
                                     if should_exit:
-                                        return
+                                        channel.send_exit_status(code)
+                                        channel.close()
+                                        break
                                     channel.sendall(PROMPT)
                                 elif byte in (8, 127):
                                     if buffer:
@@ -327,6 +336,7 @@ def main(argv=None):
     parser.add_argument('--platform', required=True)
     parser.add_argument('--host-key', type=Path, required=True)
     parser.add_argument('--ready-file', type=Path)
+    parser.add_argument('--listener-fd', type=int, help=argparse.SUPPRESS)
     parser.add_argument('--control-port', type=int)
     parser.add_argument('--runtime-dir', type=Path)
     args = parser.parse_args(argv)
@@ -336,7 +346,7 @@ def main(argv=None):
         parser.error('SSH credentials are missing')
     control = PrinterControl(args.platform, args.control_port, args.runtime_dir, args.instance_id) if args.control_port else None
     serve(args.host, args.port, username, password, args.database,
-          args.instance_id, args.platform, args.host_key, args.ready_file, control)
+          args.instance_id, args.platform, args.host_key, args.ready_file, control, listener_fd=args.listener_fd)
 
 
 if __name__ == '__main__':
