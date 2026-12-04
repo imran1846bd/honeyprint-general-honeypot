@@ -192,6 +192,7 @@ def read_config_args(args):
             cfg['decoys'][service] = True
             if port not in cfg['capture']['monitored_ports']:
                 cfg['capture']['monitored_ports'].append(port)
+        cfg['capture']['excluded_ports'] = [port for port in cfg['capture']['excluded_ports'] if port != 22]
     if args.no_s3:
         cfg['s3']['bucket'] = ''
     if args.s3_bucket:
@@ -221,24 +222,35 @@ def save_config(args):
     print(f"Deployment {identity['deployment_id']} captures on {interface}")
 
 
+def require_ssh_port_handoff(cfg):
+    if cfg['decoys']['ssh'] and (
+        not output('ss', '-ltnH', '( sport = :2222 )')
+        or output('ss', '-ltnH', '( sport = :22 )')
+    ):
+        raise RuntimeError('Move and verify EC2 admin SSH on TCP 2222 before enabling the TCP 22 decoy')
+
+
 def firewall():
     cfg = config()
+    require_ssh_port_handoff(cfg)
     interface = external_interface(cfg['capture']['interface'])
     uid = pwd.getpwnam('hp-octoprint').pw_uid
     proxy_uid = pwd.getpwnam('hp-https').pw_uid
     enabled = {name for name, on in cfg['decoys'].items() if on}
-    telnet = 'telnet' in enabled
-    if telnet and output('ss', '-ltnH', '( sport = :23 )'):
+    if 'telnet' in enabled and output('ss', '-ltnH', '( sport = :23 )'):
         raise RuntimeError('TCP 23 already serves another process')
     allowed = [80, 443, 8080, *(DECOY_PORTS[name] for name in sorted(enabled))]
     forbidden = sorted(({8081, 8082, 8090, 7125, 8883, *DECOY_PORTS.values()} - set(allowed))
-                       | {DECOY_LISTEN_PORTS['telnet']})
+                       | {DECOY_LISTEN_PORTS[name] for name in ('ssh', 'telnet')})
     ports = lambda values: '{ ' + ', '.join(map(str, values)) + ' }'
-    forward = (f'        iifname "{interface}" ip protocol tcp tcp dport 23 counter redirect to :2323'
-               if telnet else '')
-    loopback = '        ip daddr 127.0.0.1 tcp dport 23 counter redirect to :2323' if telnet else ''
-    redirected = (f'        iifname "{interface}" ip protocol tcp tcp dport 2323 '
-                  'ct original proto-dst 23 counter accept' if telnet else '')
+    redirects = [(DECOY_PORTS[name], DECOY_LISTEN_PORTS[name])
+                 for name in ('ssh', 'telnet') if name in enabled]
+    forward = '\n'.join(f'        iifname "{interface}" ip protocol tcp tcp dport {port} counter redirect to :{backend}'
+                        for port, backend in redirects)
+    loopback = '\n'.join(f'        ip daddr 127.0.0.1 tcp dport {port} counter redirect to :{backend}'
+                         for port, backend in redirects)
+    redirected = '\n'.join(f'        iifname "{interface}" ip protocol tcp tcp dport {backend} '
+                           f'ct original proto-dst {port} counter accept' for port, backend in redirects)
     policy = f"""
 delete table inet honeyprint_octoprint
 table inet honeyprint_octoprint {{
@@ -302,7 +314,9 @@ def main():
         elif args.action == 'preflight':
             preflight()
         elif args.action == 'check-config':
-            print('s3' if read_config_args(args)['s3']['bucket'] else 'local')
+            cfg = read_config_args(args)
+            require_ssh_port_handoff(cfg)
+            print('s3' if cfg['s3']['bucket'] else 'local')
         elif args.action == 'configure':
             require_mount()
             save_config(args)

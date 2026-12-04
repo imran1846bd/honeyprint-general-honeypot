@@ -165,7 +165,9 @@ ln -s "$release" "$link"
 mv -Tf "$link" "$base/current"
 systemctl daemon-reload
 systemctl restart octoprint-guard.service
-systemctl enable --now octoprint-capture.service octoprint-finalize.timer octoprint-upload.timer
+systemctl enable octoprint-capture.service
+systemctl restart octoprint-capture.service
+systemctl enable --now octoprint-finalize.timer octoprint-upload.timer
 "$base/current/deployment/aws/octoprint/verify.sh" gate
 systemctl enable --now octoprint-monitor.service octoprint-app.service
 if ! systemctl start octoprint-https.service || ! "$base/current/deployment/aws/octoprint/verify.sh"; then

@@ -21,9 +21,11 @@ instance's Availability Zone, attach it, and turn off Delete on termination
 for that volume if evidence must survive instance deletion. A 150 GiB volume
 matches the previous study; choose capacity from your retention estimate.
 
-Security Group inbound: TCP 22 only from the administrator's IP; TCP 80,
-8080, 443 for the approved web audience; TCP 2223, 23 and 1883 only for
-approved decoy clients. Do **not** open 8090, 8081, 7125, 2323 or 8883.
+Keep TCP 22 limited to the administrator's IP during initial setup. Add
+TCP 2222 from the administrator's IP before moving administrative SSH.
+After deployment verification, allow TCP 22, 23 and 1883 from the
+approved decoy audience and TCP 80, 8080 and 443 from the approved web
+audience. Keep backend ports 2223 and 2323 and dashboard port 8090 private.
 All public service traffic crosses the instance's external interface and
 is eligible for the service-port PCAP filter. Review AWS charges for EC2,
 EBS and public IPv4 before leaving the instance running.
@@ -37,6 +39,33 @@ On the Mac, save the new Region's PEM key under
 chmod 400 ~/Desktop/aws-server-credential/NEW_KEY.pem
 ssh -i ~/Desktop/aws-server-credential/NEW_KEY.pem ubuntu@NEW_ELASTIC_IP
 ```
+
+Before deploying the SSH decoy, move Ubuntu's socket-activated admin SSH
+to TCP 2222. Add 2222 to the Security Group from your IP first, and keep
+the original session open while testing the new route.
+
+```bash
+sudo systemctl is-active ssh.socket
+sudo install -d -m 0755 /etc/systemd/system/ssh.socket.d
+printf '[Socket]\nListenStream=\nListenStream=0.0.0.0:22\nListenStream=0.0.0.0:2222\n' |
+  sudo tee /etc/systemd/system/ssh.socket.d/99-honeyprint-admin.conf >/dev/null
+sudo systemctl daemon-reload
+sudo systemctl restart ssh.socket ssh.service
+```
+
+On the Mac, verify a second login with `ssh -p 2222 -i PATH_TO_KEY ubuntu@NEW_ELASTIC_IP`.
+From that verified session, remove TCP 22 from the admin socket.
+
+```bash
+printf '[Socket]\nListenStream=\nListenStream=0.0.0.0:2222\n' |
+  sudo tee /etc/systemd/system/ssh.socket.d/99-honeyprint-admin.conf >/dev/null
+sudo systemctl daemon-reload
+sudo systemctl restart ssh.socket ssh.service
+sudo ss -ltnp '( sport = :22 or sport = :2222 )'
+```
+
+Confirm a fresh admin login on 2222 before deploying. OctoPrint bootstrap
+restarts the recorder to apply the new public ports to the PCAP filter.
 
 On the new EC2 instance:
 
@@ -146,7 +175,7 @@ From an approved Mac IP, test the decoy consoles separately from
 administrative SSH:
 
 ```bash
-ssh -p 2223 admin@NEW_ELASTIC_IP
+ssh admin@NEW_ELASTIC_IP
 telnet NEW_ELASTIC_IP 23
 mosquitto_sub -h NEW_ELASTIC_IP -p 1883 -u admin -P admin \
   -t 'honeyprint/octo_01/#' -v
@@ -155,14 +184,14 @@ mosquitto_sub -h NEW_ELASTIC_IP -p 1883 -u admin -P admin \
 The default instance ID is `octo_01`; change the MQTT topic if
 `HONEYPRINT_INSTANCE_ID` is changed. These console services send commands
 to the selected virtual printer and write interaction evidence. The
-administrative EC2 SSH connection stays on port 22 with the PEM key.
+administrative EC2 SSH connection uses port 2222 with the PEM key.
 
 ## 5. Dashboard from the Mac
 
 Open a **separate Mac Terminal** and leave the tunnel running:
 
 ```bash
-ssh -i ~/Desktop/aws-server-credential/NEW_KEY.pem \
+ssh -p 2222 -i ~/Desktop/aws-server-credential/NEW_KEY.pem \
   -L 127.0.0.1:18090:127.0.0.1:8090 ubuntu@NEW_ELASTIC_IP
 ```
 
@@ -196,7 +225,7 @@ On the Mac, to stream closed/finalized evidence into Desktop:
 ```bash
 mkdir -p ~/Desktop/HoneyPrint-OctoPrint-PCAP
 set -o pipefail
-ssh -i ~/Desktop/aws-server-credential/NEW_KEY.pem ubuntu@NEW_ELASTIC_IP \
+ssh -p 2222 -i ~/Desktop/aws-server-credential/NEW_KEY.pem ubuntu@NEW_ELASTIC_IP \
   'sudo -n tar -C /data/honeyprint/octoprint -cf - segments pcap archives' \
   | tar -C ~/Desktop/HoneyPrint-OctoPrint-PCAP -xf -
 ```
@@ -205,7 +234,7 @@ To copy a readable snapshot of the current active PCAP without stopping
 capture, run on the Mac:
 
 ```bash
-ssh -i ~/Desktop/aws-server-credential/NEW_KEY.pem ubuntu@NEW_ELASTIC_IP \
+ssh -p 2222 -i ~/Desktop/aws-server-credential/NEW_KEY.pem ubuntu@NEW_ELASTIC_IP \
   'pcap=$(sudo -n find /data/honeyprint/octoprint/active -maxdepth 1 -type f -name "*.pcap" -print -quit); test -n "$pcap" && sudo -n tcpdump -r "$pcap" -w -' \
   > ~/Desktop/HoneyPrint-OctoPrint-PCAP/active-snapshot.pcap
 ```
