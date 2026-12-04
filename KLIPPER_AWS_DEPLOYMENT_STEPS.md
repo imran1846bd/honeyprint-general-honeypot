@@ -1,6 +1,26 @@
 # Deploy HoneyPrint Klipper on one AWS EC2 instance
 
-The existing Mainsail UI, Moonraker and simulated AVR printer run on one EC2 instance. The public web listener uses TCP **8080**. The analyst dashboard uses loopback TCP **8090** through Systems Manager. The host recorder runs through systemd and uses an independent encrypted EBS volume. EC2, EBS, VPC Flow Logs and S3 can incur charges.
+The existing Mainsail UI, Moonraker and simulated AVR printer run on one EC2 instance. Mainsail is reachable over HTTP on TCP **80** and **8080**, and HTTPS on TCP **443**. The host redirects TCP 80 to the same Klipper web listener on 8080. The analyst dashboard uses loopback TCP **8090** through Systems Manager. The host recorder runs through systemd and uses an independent encrypted EBS volume. EC2, EBS, VPC Flow Logs and S3 can incur charges.
+
+## Quick start without S3 or an IAM instance role
+
+Use Ohio (`us-east-2`) for the deployment discussed here. Launch one Ubuntu Server 24.04 LTS **x86-64** EC2 instance with a key pair, a **30 GiB encrypted gp3** root disk and a separate **250 GiB encrypted gp3** evidence disk if following the two-month storage estimate. Turn off **Delete on termination** for the evidence disk. Set IMDSv2 to required and hop limit to 1. Leave the IAM instance profile blank. Allow admin TCP 22 only from your own IP, and web TCP 80, 8080 and 443 from your commissioning IP.
+
+Connect as `ubuntu` on TCP 22 with your EC2 key. Clone the repository and prepare the separate EBS disk by serial using the storage steps below. Run bootstrap from the checkout after `findmnt /data/honeyprint` shows the evidence disk.
+
+```bash
+sudo bash deployment/aws/klipper/bootstrap.sh --no-s3 --region us-east-2 --enable-decoys
+sudo bash deployment/aws/klipper/verify.sh
+```
+
+Use an SSH tunnel from your Mac to reach the private dashboard. The example uses local port 18090 so a Mac dashboard already listening on 8090 can stay open.
+
+```bash
+ssh -N -i ~/Downloads/honeyprint-klipper.pem \
+    -L 127.0.0.1:18090:127.0.0.1:8090 ubuntu@EC2_PUBLIC_IP
+```
+
+Open `http://127.0.0.1:18090/` and change the temporary dashboard password. The following AWS Console sections also cover the optional S3 and SSM path.
 
 ## A. AWS Console
 
@@ -8,7 +28,7 @@ The existing Mainsail UI, Moonraker and simulated AVR printer run on one EC2 ins
 2. In **S3 → Create bucket**, create the bucket in the EC2 region. Enable **Block all public access**, **Bucket owner enforced**, **versioning** and default **SSE-S3 (AES-256)**. Apply [the TLS-only bucket policy](deployment/aws/klipper/bucket-policy.example.json) after substituting the bucket name. If institutional policy requires SSE-KMS, set `encryption` to `aws:kms` and `kms_key_id` to the key ARN in the configuration. Give the role `kms:GenerateDataKey` and `kms:Decrypt` on that key and allow that role in the key policy. Review storage lifecycle separately. An optional rule can abort incomplete multipart uploads after seven days. Keep completed objects and versions for the approved retention period. A killed multipart upload is retried from local evidence. The optional S3 lifecycle rule handles parts that could not be aborted before the outage.
 3. In **IAM → Roles → Create role**, select **AWS service → EC2**. Attach `AmazonSSMManagedInstanceCore` and add an inline policy from [iam-policy.example.json](deployment/aws/klipper/iam-policy.example.json). Replace both the bucket and deployment ID variables. Replace the prefix in that policy if changing it in the configuration. The example grants read, write and verify within the two deployment prefixes and can abort an incomplete upload. Use a separate authorized researcher role to retrieve evidence from a laptop.
 4. Create a dedicated VPC and public subnet. Attach an internet gateway and associate a route table with `0.0.0.0/0` through the internet gateway. Avoid routing the subnet to your institutional networks. Leave EC2 outbound access sufficient for AWS SSM, S3, DNS and package installation. The workload has a separate host egress policy.
-5. Create a Security Group allowing inbound TCP **8080** from your approved audience. Start with the investigator's IP for commissioning. For an authorized Internet-facing study, widen to `0.0.0.0/0` after completing the final checklist. Leave **8090, 7125, 22, 1883 and 8883** closed initially. Optionally open 22 or 1883 only after enabling and verifying the corresponding decoy. Prefer SSM for administration. If using real SSH, configure it on 2222 and restrict its Security Group rule to the administrator's IP. Never assign real SSH to decoy port 22.
+5. Create a Security Group allowing inbound TCP **80, 8080 and 443** from the investigator's IP during commissioning. If using SSH for administration, allow **TCP 22 from your own IP only** and use the EC2 key pair. After verification, allow decoy ports **2223, 23 and 1883** from approved test IPs. Leave **8090, 7125 and 8883** closed.
 6. Launch **Ubuntu Server 24.04 LTS, x86-64** as **t3.medium** with **30 GiB encrypted gp3** for the root volume and **100 GiB encrypted gp3** for a separate evidence volume in the same Availability Zone. Disable **Delete on termination** for the evidence volume. Attach the instance profile. Under advanced metadata options set **IMDSv2 required** and the **response hop limit to 1**. Use an Ubuntu AMI with SSM Agent and check **Systems Manager → Fleet Manager** for a managed instance. If SSM cannot reach the instance, verify its agent status, instance role, subnet route and outbound HTTPS.
 7. Allocate and associate an **Elastic IP**. Optionally configure **VPC Flow Logs** with traffic type **ALL** and approved retention. They provide accepted and rejected flow metadata. A host recorder cannot see packets rejected upstream by Security Groups or NACLs.
 8. Open **Systems Manager → Session Manager → Start session** for the instance.
@@ -34,7 +54,7 @@ sudo bash deployment/aws/klipper/prepare-storage.sh /dev/nvme1n1 --format-blank
 sudo bash deployment/aws/klipper/preflight.sh
 ```
 
-Copy the configuration template outside the clone. Set `deployment_id` to the ID in the IAM policy. The default interface selection uses the Linux default route. For multiple routes set `capture.interface` to the intended ENI after checking `ip -br link` and `ip route show default`. Leave the default 8080 and 8090 listeners as documented.
+Copy the configuration template outside the clone. Set `deployment_id` to the ID in the IAM policy. The default interface selection uses the Linux default route. For multiple routes set `capture.interface` to the intended ENI after checking `ip -br link` and `ip route show default`. Leave the default 8080 backend and private 8090 listener as documented.
 
 ```bash
 cp deployment/aws/klipper/config.example.json ~/honeyprint-klipper.json
@@ -48,13 +68,11 @@ sudo bash deployment/aws/klipper/verify.sh
 
 The bootstrap installs packages and scoped systemd units, builds the existing simulator image, checks rootless Docker, activates host filtering, validates S3 with a private `manifests/_preflight.json` object and starts capture before allowing the web service. First image build time depends on package downloads and CPU. For a local-only study, replace `--s3-bucket MY_BUCKET_NAME` with `--no-s3`. Verify the bucket policy and the private probe in S3 before opening collection to visitors.
 
-If enabling the SSH decoy, open a verified SSM session first. Mask the system OpenSSH services and socket on this dedicated instance. Set `decoys.ssh` in the configuration, rerun the bootstrap with that file, confirm that port 22 serves only the HoneyPrint simulated console, then add the Security Group rule. An existing HoneyPrint MQTT service can be enabled through `decoys.mqtt` for TCP 1883. It never relays to an external broker. There is no MQTT TLS decoy on 8883. A configured capture port may still be observed without a listening service if the Security Group admits it. Moonraker communicates inside the container and has no published 7125 endpoint.
+New deployments enable the simulated SSH console on TCP 2223, MQTT on TCP 1883 and Telnet console on TCP 23. Administrative SSH keeps the standard TCP 22 port and is excluded from PCAP. Existing hosts already using administrative SSH on 2222 can keep using that port until standard SSH on 22 is configured and verified. For an existing deployment, rerun bootstrap with `--enable-decoys` to enable all three and add their ports to the capture filter. The `decoys` keys can disable individual listeners. MQTT has no TLS listener on 8883, and Moonraker has no published 7125 endpoint.
 
-```bash
-sudo systemctl mask --now ssh.service ssh.socket
-```
+For the default lab credentials, connect with `ssh -p 2223 admin@EC2_ELASTIC_IP` or `telnet EC2_ELASTIC_IP 23` and use the password `admin`. Try the simulated `help` and `status` commands. An MQTT client can subscribe to `honeyprint/klipper_01/#` on 1883 with the same lab credentials. Keep SSH administration credentials separate from these simulated services. Use the [interaction command reference](commands.md) for supported printer actions and topics.
 
-From an authorized outside client, open `http://EC2_ELASTIC_IP:8080/`. Confirm that files, history and console connect to that same origin and Moonraker reports Klipper ready. The host bridge serves the existing Mainsail files and API, so an additional Docker port mapping or reverse proxy is unnecessary. Make a controlled request from that client and check the host capture counter after a heartbeat. A local loopback health check alone does not traverse the ENI.
+From an authorized outside client, open `http://EC2_ELASTIC_IP/` and `http://EC2_ELASTIC_IP:8080/`. The HTTPS endpoint is `https://EC2_ELASTIC_IP/`. First bootstrap creates a self-signed certificate for the instance's public IP if you have not installed a certificate. A browser will require trust for that certificate. For normal browser trust, install a matching full-chain certificate and private key as `/etc/honeyprint-klipper/tls/server.crt` and `/etc/honeyprint-klipper/tls/server.key` before bootstrap, then access HTTPS using the hostname or IP in the certificate. Bootstrap preserves existing files. Renew or replace the certificate before it expires and restart `klipper-https.service`. PCAP captures TLS packets on 443. HTTPS request contents are encrypted in the capture, while application interactions still appear in the dashboard. Confirm that files, history and console connect to that same origin and Moonraker reports Klipper ready. The host bridge serves Mainsail and Moonraker. HoneyPrint's own nginx service terminates TLS on 443 and forwards it to that bridge. Make a controlled request from that client and check the host capture counter after a heartbeat. A local loopback health check alone does not traverse the ENI.
 
 ### Dashboard from your laptop
 
@@ -141,8 +159,8 @@ Use an actual daily filename from the weekly directory. Wireshark can open the f
 
 ```bash
 tcpdump -nn -r 2026-12-03.pcap
-tcpdump -nn -r 2026-12-03.pcap 'tcp port 8080'
-tcpdump -nn -r 2026-12-03.pcap 'tcp port 22'
+tcpdump -nn -r 2026-12-03.pcap 'tcp port 80 or tcp port 8080'
+tcpdump -nn -r 2026-12-03.pcap 'tcp port 2223 or tcp port 23'
 tcpdump -nn -r 2026-12-03.pcap 'tcp port 1883'
 tshark -n -r 2026-12-03.pcap -Y mqtt
 tshark -n -r 2026-12-03.pcap -q -z io,phs
@@ -156,7 +174,7 @@ Restrict evidence according to your research approval and retention policy. Host
 ## Before opening the Security Group
 
 - [ ] Confirm encrypted EBS volumes, EBS device identity, IMDSv2 and hop limit 1.
-- [ ] Confirm the capture status and ENI, and verify from an authorized client that 8080 is observed.
+- [ ] Confirm the capture status and ENI, and verify from an authorized client that 80, 8080 and 443 are observed.
 - [ ] Confirm 8090 is absent from inbound rules and protected over SSM. Replace the temporary password.
 - [ ] Confirm the guard, rootless Docker and no-network simulator checks pass.
 - [ ] Confirm the private S3 probe, review IAM permissions and test a controlled archive retrieval.
