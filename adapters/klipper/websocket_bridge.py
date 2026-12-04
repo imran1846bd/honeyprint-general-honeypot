@@ -1,5 +1,7 @@
 """Bounded RFC 6455 text frames forwarded to a real Moonraker WebSocket."""
 import base64
+from contextlib import nullcontext
+import ssl
 import hashlib
 import json
 import math
@@ -179,6 +181,7 @@ def serve(handler,environment,emit,stopping):
         handler.send_error(400);return
     process=websocket(environment)
     done=threading.Event();lock=threading.Lock();receiver=None
+    encrypted = isinstance(handler.connection, ssl.SSLSocket)
     try:
         if not select.select([process.stdout],[],[],8)[0]: raise TimeoutError()
         hello=json.loads(process.stdout.readline(MAX_MESSAGE+1))
@@ -200,14 +203,19 @@ def serve(handler,environment,emit,stopping):
             except Exception: pass
             finally:
                 done.set()
-                try: handler.connection.shutdown(2)
-                except OSError: pass
+                with lock if encrypted else nullcontext():
+                    try: handler.connection.shutdown(2)
+                    except OSError: pass
         receiver=threading.Thread(target=receive,daemon=True);receiver.start()
         fragmented=bytearray();in_fragment=False
         while not done.is_set() and not stopping.is_set():
             # A timeout while a frame is partial closes the stream, avoiding parser desynchronization.
-            if not select.select([handler.connection],[],[],.5)[0]: continue
-            final,opcode,payload=read_frame(handler.rfile)
+            with lock if encrypted else nullcontext():
+                buffered = encrypted and handler.connection.pending()
+            if not buffered and not select.select([handler.connection],[],[],.5)[0]:
+                continue
+            with lock if encrypted else nullcontext():
+                final,opcode,payload=read_frame(handler.rfile)
             if opcode==8:
                 write_frame(handler.connection,lock,8,payload);break
             if opcode==9:
