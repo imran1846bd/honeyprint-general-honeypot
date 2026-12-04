@@ -85,7 +85,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt -r requirements-ml.txt -r deployment/aws/octoprint/requirements.txt
 
 # Build the checked-in OctoPrint source once, under this immutable release.
-# The selected interpreter is symlinked at a stable path for quickstart.
+# Invoke Python at its venv path so it finds the adjacent pyvenv.cfg.
 .venv/bin/python - <<'PY' > "$scratch/octoprint.env"
 import os
 from pathlib import Path
@@ -100,7 +100,9 @@ for key in ('_HONEYPRINT_OCTOPRINT_VERSION', '_HONEYPRINT_OCTOPRINT_SOURCE_SHA25
 PY
 python_path=$(sed -n 's/^OCTOPRINT_PYTHON=//p' "$scratch/octoprint.env")
 [[ -x $python_path ]] || { echo 'OctoPrint Python build is unavailable.' >&2; exit 1; }
-ln -s "$python_path" "$release/.honeyprint/octoprint-python"
+launcher="$release/.honeyprint/octoprint-python"
+printf '#!/bin/bash\nexec %q "$@"\n' "$python_path" > "$launcher"
+chmod 0755 "$launcher"
 grep '^_HONEYPRINT_' "$scratch/octoprint.env" > "$scratch/engine.env" || true
 
 if [[ ! -e $settings/app.env ]]; then
