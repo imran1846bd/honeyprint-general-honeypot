@@ -1,10 +1,20 @@
-# HoneyPrint - Generalized Additive Manufacturing Honeypot Framework
+# HoneyPrint | Generalized Additive Manufacturing Honeypot Framework
 
-HoneyPrint is a proposed configuration-driven framework for additive manufacturing (AM) honeypot research. This README follows the design in *HoneyPrint Academic Framework: OctoPrint, Klipper and Custom* and maps it to the current repository structure.
+HoneyPrint is a research framework for running virtual additive manufacturing
+services and collecting interaction evidence. The `main` branch provides the
+general launcher and common configuration for native OctoPrint, OctoPrint Main,
+Klipper and researcher-defined HTTP services.
 
-**Implementation status:** the local OctoPrint prototype now supports validated profiles, pinned deployment recipes, managed Virtual Printer startup, passive audit capture, normalized events, bounded queuing, transactional SQLite storage, verified readiness and graceful stop/restart. Read-only attachment supports state polling. A runnable custom HTTP adapter example, versioned extension SDK, rule findings, incremental local alert watcher and evidence dashboard with CSV export and log clearing are also implemented. Five manufacturing stages, simplified physical models and private G-code artifact retention are implemented for the custom example. A source-pinned upstream Klipper and Moonraker backend now runs compiled AVR firmware through SimulAVR, with verified MCU readiness, a bounded loopback JSON bridge, state observations and owned container cleanup. Pinned Mainsail assets, live native WebSocket subscriptions, command submission evidence and retained native G-code upload/download are implemented. Uploaded files can execute through Klipper virtual SD and report native print completion. The architecture below remains the full target framework.
+Select a platform in `.env` and run `./run.sh`. The selected adapter owns its
+platform runtime and reports supported observations to the shared evidence store.
+The analyst dashboard displays interactions and analysis results. See the
+[reference architecture](#2-general-framework-architecture) for the design
+and the [configuration guide](#profiles-and-advanced-configuration) for overrides.
 
-For the Klipper-only EC2 installation with independent packet capture and an authenticated analyst dashboard, see the [AWS deployment guide](KLIPPER_AWS_DEPLOYMENT_STEPS.md).
+For an AWS EC2 deployment with host PCAP capture and weekly evidence archives,
+use the platform branch and its guide:
+[OctoPrint on EC2](https://github.com/imran1846bd/honeyprint-general-honeypot/blob/octoprint/OCTOPRINT_AWS_DEPLOYMENT_STEPS.md)
+or [Klipper on EC2](https://github.com/imran1846bd/honeyprint-general-honeypot/blob/klipper/KLIPPER_AWS_DEPLOYMENT_STEPS.md).
 
 ## One configuration and one honeypot URL
 
@@ -41,7 +51,7 @@ If you extracted it elsewhere, change the `cd` path to that folder. To use Git i
 
 ```bash
 cd "$HOME/Desktop"
-git clone https://github.com/imran1846bd/honeyprint-general-honeypot.git
+git clone --branch main --single-branch https://github.com/imran1846bd/honeyprint-general-honeypot.git
 cd honeyprint-general-honeypot
 ```
 
@@ -74,6 +84,12 @@ HONEYPRINT_DASHBOARD_PORT=8090
 ```
 
 Set `HONEYPRINT_PLATFORM=klipper` for Mainsail/Klipper, `octoprint-main` for the bundled simulator, or `custom` for the custom lab. Each selection uses the same `HONEYPRINT_PORT` but a different interface. The common file is `.env`; edit `configs/platforms/octoprint.yaml`, `klipper.yaml` or `custom.yaml` only for platform-specific options. Save the file before starting. Do not run `source .env`: the launcher reads it as literal settings.
+
+Use [`.env.example`](.env.example) as the shared settings reference. It covers
+platform and ports, printer geometry, evidence paths, capture categories,
+analysis, and supported preheat and camera options. The launcher reads the
+local `.env` at startup. Keep deployment credentials and machine-specific paths
+in that local file.
 
 SSH, Telnet and MQTT are **off by default**. To enable one, change its `HONEYPRINT_*_ENABLED` value in `.env` to `true`. Their default ports are 2223, 2323 and 1884, respectively. The analyst dashboard is on by default.
 
