@@ -1,0 +1,35 @@
+[Unit]
+Description=HoneyPrint OctoPrint host packet capture
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/data/honeyprint
+BindsTo=data-honeyprint.mount
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=hp-capture
+Group=hp-evidence
+WorkingDirectory=/opt/honeyprint-octoprint/current
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TZ=UTC LC_ALL=C
+ExecStart=/opt/honeyprint-octoprint/current/.venv/bin/python -m deployment.aws.octoprint.capture
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillMode=mixed
+UMask=0027
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=CAP_NET_RAW
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_PACKET AF_INET AF_INET6
+ProtectSystem=strict
+ReadWritePaths=/data/honeyprint/octoprint/active /data/honeyprint/octoprint/segments /data/honeyprint/octoprint/state /data/honeyprint/octoprint/collector_logs
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
