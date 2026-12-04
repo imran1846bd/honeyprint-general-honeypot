@@ -20,7 +20,7 @@ ssh -N -i ~/Downloads/honeyprint-klipper.pem \
     -L 127.0.0.1:18090:127.0.0.1:8090 ubuntu@EC2_PUBLIC_IP
 ```
 
-Open `http://127.0.0.1:18090/` and change the temporary dashboard password. The following AWS Console sections also cover the optional S3 and SSM path.
+Open `http://127.0.0.1:18090/` to view logs directly; no dashboard login is required. Keep port 8090 closed to public traffic. The following AWS Console sections also cover the optional S3 and SSM path.
 
 ## A. AWS Console
 
@@ -83,11 +83,11 @@ aws ssm start-session --target INSTANCE_ID --document-name AWS-StartPortForwardi
     --parameters '{"portNumber":["8090"],"localPortNumber":["8090"]}' --region us-east-1
 ```
 
-Open `http://localhost:8090`. On an initialized deployment use **admin / admin** once and immediately set a new password of at least 12 bytes. Change the username on the same screen if desired. Until the password changes, the dashboard, interactions API, CSV and evidence downloads stay locked. The browser uses local HTTP to the encrypted SSM tunnel. Keep the listener private. Credential updates revoke existing sessions. Recovery uses a terminal and leaves the evidence untouched.
+Open `http://localhost:8090/` to view interactions and network evidence directly. There is no dashboard login. The browser uses local HTTP through the encrypted SSM tunnel. The service binds only to EC2 loopback; keep inbound TCP 8090 closed in the Security Group and grant tunnel access only to authorized operators.
 
 ## C. Operations
 
-Run these in the EC2 checkout. The installed source and its Python environment are under `/opt/honeyprint-klipper/current`. Dashboard credentials, event SQLite and evidence remain on EBS. systemd starts the recorder independently of the public application on reboot.
+Run these in the EC2 checkout. The installed source and its Python environment are under `/opt/honeyprint-klipper/current`. Event SQLite and evidence remain on EBS. systemd starts the recorder independently of the public application on reboot.
 
 ```bash
 sudo bash deployment/aws/klipper/status.sh
@@ -105,7 +105,6 @@ sudo ls /data/honeyprint/klipper/upload_state
 df -h /data/honeyprint
 sudo bash deployment/aws/klipper/archive-now.sh
 sudo bash deployment/aws/klipper/retry-upload.sh
-sudo bash deployment/aws/klipper/reset-admin.sh
 ```
 
 Stop only the app to keep collecting host packets. Stopping capture flushes and preserves its current segments. `stop.sh all` stops the application, dashboard, capture and timers. After such a stop on the same boot, run `sudo systemctl start klipper-finalize.timer klipper-upload.timer` and use the documented start commands. A normal `sudo systemctl reboot` invokes the systemd stop sequence and enabled services restart. For an update, review the new commit, run `git pull --ff-only` as the checkout owner and run `sudo bash deployment/aws/klipper/update.sh`. The existing configuration is reused unless you pass `--file /path/to/config.json`. An application-only update leaves the recorder running. Restart `klipper-capture.service` to activate a change to its code or detector settings. Its operational history records the restart gap.
@@ -175,7 +174,7 @@ Restrict evidence according to your research approval and retention policy. Host
 
 - [ ] Confirm encrypted EBS volumes, EBS device identity, IMDSv2 and hop limit 1.
 - [ ] Confirm the capture status and ENI, and verify from an authorized client that 80, 8080 and 443 are observed.
-- [ ] Confirm 8090 is absent from inbound rules and protected over SSM. Replace the temporary password.
+- [ ] Confirm 8090 is absent from inbound rules and the dashboard opens only through an authorized SSH or SSM tunnel.
 - [ ] Confirm the guard, rootless Docker and no-network simulator checks pass.
 - [ ] Confirm the private S3 probe, review IAM permissions and test a controlled archive retrieval.
 - [ ] Complete a representative print on the chosen EC2 type, then confirm reboot and backup recovery in your environment.
