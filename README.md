@@ -41,7 +41,7 @@ If you extracted it elsewhere, change the `cd` path to that folder. To use Git i
 
 ```bash
 cd "$HOME/Desktop"
-git clone https://github.com/imran1846bd/honeyprint-general-honeypot.git
+git clone --branch klipper --single-branch https://github.com/imran1846bd/honeyprint-general-honeypot.git
 cd honeyprint-general-honeypot
 ```
 
@@ -74,6 +74,8 @@ HONEYPRINT_DASHBOARD_PORT=8090
 ```
 
 Set `HONEYPRINT_PLATFORM=klipper` for Mainsail/Klipper, `octoprint-main` for the bundled simulator, or `custom` for the custom lab. Each selection uses the same `HONEYPRINT_PORT` but a different interface. The common file is `.env`; edit `configs/platforms/octoprint.yaml`, `klipper.yaml` or `custom.yaml` only for platform-specific options. Save the file before starting. Do not run `source .env`: the launcher reads it as literal settings.
+
+For a local Klipper run, set `HONEYPRINT_PLATFORM=klipper` and start Docker first. The default `HONEYPRINT_PORT=8084` serves Mainsail at `http://127.0.0.1:8084`. The dashboard stays at `http://127.0.0.1:8090`. Klipper's optional SSH, Telnet and MQTT consoles use 2223, 2323 and 1884 unless you change their individual `.env` ports. The AWS deployment uses a separate host configuration with public HTTP 80 and 8080, HTTPS 443, SSH decoy 2223, Telnet decoy 23, MQTT decoy 1883, and a private dashboard on 8090. Local and AWS port defaults are intentionally different.
 
 SSH, Telnet and MQTT are **off by default**. To enable one, change its `HONEYPRINT_*_ENABLED` value in `.env` to `true`. Their default ports are 2223, 2323 and 1884, respectively. The analyst dashboard is on by default.
 
@@ -595,9 +597,9 @@ main(registry=registry)
 
 ### Capture local Klipper network traffic on macOS
 
-With Docker Desktop running and `HONEYPRINT_PLATFORM=klipper` selected in the local `.env`, start `./run.sh` in a terminal. Enter your Mac password when `sudo` asks for permission to run `tcpdump`. With the web port set to 8080, the Mac launcher also starts loopback HTTP on 80 and HTTPS on 443. The printed startup line lists all three URLs. Packet capture includes all three; dashboard traffic stays on 8090. The HTTPS listener uses a self-signed localhost certificate in `.honeyprint/local-tls`. To run only the configured web port, set `HONEYPRINT_LOCAL_STANDARD_PORTS=0` when starting the launcher. Other platforms continue to use their existing launcher behavior.
+With Docker Desktop running and `HONEYPRINT_PLATFORM=klipper` selected in the local `.env`, start `./run.sh` in a terminal. Enter your Mac password when `sudo` asks for permission to run `tcpdump`. At the default web port 8084, Mainsail is available at `http://127.0.0.1:8084`. If you change `HONEYPRINT_PORT` to 8080, the Mac launcher also starts loopback HTTP on 80 and HTTPS on 443. The printed startup line lists the available URLs. Packet capture includes enabled web ports; dashboard traffic stays on 8090. The HTTPS listener uses a self-signed localhost certificate in `.honeyprint/local-tls`. To run only the configured web port, set `HONEYPRINT_LOCAL_STANDARD_PORTS=0` when starting the launcher. Other platforms continue to use their existing launcher behavior.
 
-For the Klipper companion services, set `HONEYPRINT_SSH_ENABLED=true`, `HONEYPRINT_TELNET_ENABLED=true`, and `HONEYPRINT_MQTT_ENABLED=true` in `.env`. Set the matching `_PORT` values to 22, 23, and 1883 and the matching `_HOST` values to `127.0.0.1`. The launcher uses sudo to reserve TCP 22 and 23, and captures the configured ports of enabled companions. Their interactions also go to the shared evidence database.
+For the Klipper companion services, set `HONEYPRINT_SSH_ENABLED=true`, `HONEYPRINT_TELNET_ENABLED=true`, and `HONEYPRINT_MQTT_ENABLED=true` in `.env`. Their local defaults are TCP 2223, 2323 and 1884. You may instead set the matching `_PORT` values to 22, 23 and 1883 with the matching `_HOST` values at `127.0.0.1`; on macOS the launcher uses sudo to reserve TCP 22 and 23. Packet capture includes enabled companion ports, and their interactions enter the shared evidence database.
 
 Set `HONEYPRINT_LOCAL_PCAP_DIR` in `.env` to choose the Mac packet evidence folder. The default is `~/Desktop/HoneyPrintEvidence/klipper/`. Open segments appear in `active/`; closed segments move to `segments/`. Finalized UTC dates and their SHA-256 checksums appear under `pcap/klipper_week_N/` once the maintenance job processes the completed period. Weekly `.tar.gz` files appear in `archives/` after seven UTC dates from the first capture. Maintenance runs while the launcher runs and catches up when restarted. The interaction dashboard remains separate from these packet files. Sleep, shutdown and time between runs can produce gaps.
 
