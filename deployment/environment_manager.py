@@ -123,14 +123,22 @@ class OctoPrintEnvironment:
             settings['temperature']={'profiles':[{'name':'HoneyPrint Preheat','extruder':common['preheat_hotend_c'],
                 'bed':common['preheat_bed_c'] if profile['heated_bed'] else 0}]}
             source_dir = os.environ.get('_HONEYPRINT_OCTOPRINT_SOURCE_DIR')
+            camera_port = os.environ.get('_HONEYPRINT_OCTOPRINT_CAMERA_PORT')
             camera_source=common['camera_source']
             if common['camera_enabled']:
                 if camera_source.startswith(('http://','https://')):
                     settings['plugins']['classicwebcam']={'stream':camera_source,'snapshot':None,'_config_version':1}
                 elif source_dir and (Path(source_dir) / 'tools/simulated_webcam.py').is_file():
-                    self.camera = SourceCamera(self.root, self.python, source_dir, video=None if camera_source=='auto' else camera_source)
-                    settings['plugins']['classicwebcam'] = dict(self.camera.settings(), _config_version=1)
-                elif camera_source!='auto':
+                    self.camera = SourceCamera(
+                        self.root, self.python, source_dir,
+                        video=None if camera_source == 'auto' else camera_source,
+                        port=int(camera_port) if camera_port else None,
+                    )
+                    webcam = dict(self.camera.settings(), _config_version=1)
+                    if camera_port:
+                        webcam['stream'] = '/webcam/stream'
+                    settings['plugins']['classicwebcam'] = webcam
+                elif camera_source!='auto' or camera_port:
                     raise ValueError('Video camera source requires the selected OctoPrint source camera helper')
             else:
                 settings['plugins']['_disabled'].append('classicwebcam')

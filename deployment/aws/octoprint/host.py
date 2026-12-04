@@ -231,7 +231,7 @@ def firewall():
     if telnet and output('ss', '-ltnH', '( sport = :23 )'):
         raise RuntimeError('TCP 23 already serves another process')
     allowed = [80, 443, 8080, *(DECOY_PORTS[name] for name in sorted(enabled))]
-    forbidden = sorted(({8081, 8090, 7125, 8883, *DECOY_PORTS.values()} - set(allowed))
+    forbidden = sorted(({8081, 8082, 8090, 7125, 8883, *DECOY_PORTS.values()} - set(allowed))
                        | {DECOY_LISTEN_PORTS['telnet']})
     ports = lambda values: '{ ' + ', '.join(map(str, values)) + ' }'
     forward = (f'        iifname "{interface}" ip protocol tcp tcp dport 23 counter redirect to :2323'
@@ -260,10 +260,11 @@ table inet honeyprint_octoprint {{
         type filter hook output priority -10; policy accept;
         meta skuid {uid} ct state established,related accept
         meta skuid {uid} oifname "lo" tcp dport 8081 accept
+        meta skuid {uid} oifname "lo" ip daddr 127.0.0.1 tcp dport 8082 accept
         meta skuid {uid} oifname "lo" meta l4proto udp accept
         meta skuid {uid} counter reject
         meta skuid {proxy_uid} ct state established,related accept
-        meta skuid {proxy_uid} oifname "lo" ip daddr 127.0.0.1 tcp dport 8081 accept
+        meta skuid {proxy_uid} oifname "lo" ip daddr 127.0.0.1 tcp dport {{ 8081, 8082 }} accept
         meta skuid {proxy_uid} counter reject
     }}
 }}

@@ -94,6 +94,22 @@ systemctl is-active --quiet octoprint-https.service
 [[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/) == 200 ]]
 [[ $(ss -ltnH '( sport = :8090 )' | awk '{print $4}') == 127.0.0.1:8090 ]]
 [[ $(ss -ltnH '( sport = :8081 )' | awk '{print $4}') == 127.0.0.1:8081 ]]
+[[ $(ss -ltnH '( sport = :8082 )' | awk '{print $4}') == 127.0.0.1:8082 ]]
+python3 - <<'PY'
+import http.client
+
+for port in (80, 8080):
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+    try:
+        connection.request('GET', '/webcam/stream')
+        with connection.getresponse() as response:
+            if (response.status != 200
+                    or response.headers.get_content_type() != 'multipart/x-mixed-replace'
+                    or b'\xff\xd8' not in response.read(256)):
+                raise SystemExit(f'OctoPrint webcam did not serve a JPEG stream on TCP {port}.')
+    finally:
+        connection.close()
+PY
 python3 - <<'PY'
 import socket
 from time import monotonic, sleep

@@ -116,7 +116,7 @@ values = read_env(Path('/etc/honeyprint-octoprint/app.env'))
 expected = {'HONEYPRINT_PLATFORM': 'octoprint', 'HONEYPRINT_PORT': '8081',
     'HONEYPRINT_RUNTIME_DIR': '/data/honeyprint/octoprint/interaction_logs',
     'HONEYPRINT_OCTOPRINT_SOURCE': '', 'HONEYPRINT_ANALYST_ENABLED': 'false',
-    'HONEYPRINT_CAMERA_ENABLED': 'false',
+    'HONEYPRINT_CAMERA_SOURCE': 'auto',
     'HONEYPRINT_OCTOPRINT_PYTHON': '/opt/honeyprint-octoprint/current/.honeyprint/octoprint-python'}
 for name, value in expected.items():
     if values.get(name) != value:
