@@ -45,9 +45,19 @@ Platform adapters connect the selected interfaces to virtual printers or custom 
 | `.honeyprint/quickstart/events.sqlite3` | Interaction evidence |
 | `.honeyprint/quickstart/analysis.sqlite3` | Analysis results and classifications |
 
+To list the evidence databases from the project directory, run
+`ls -lh .honeyprint/quickstart/*.sqlite3`. On macOS, run
+`open .honeyprint/quickstart` to open that directory in Finder.
+If you set `HONEYPRINT_RUNTIME_DIR`, use that path instead.
+
 ## Packet capture
 
-For local PCAP, run `tcpdump` in a separate terminal. Use `lo0` on macOS or `lo` on Linux. Match the filter to your `.env` ports.
+For local PCAP, run `tcpdump` in a separate terminal while HoneyPrint is running.
+Use `lo0` on macOS or `lo` on Linux. Match the filter to the ports shown by
+the launcher. For example, if the web port is `8080` and MQTT is `1883`,
+use those ports in place of `8084` and `1884` below.
+If an older `.env` contains `HONEYPRINT_LOCAL_PCAP_DIR`, comment out that line
+before running the general launcher and choose the capture path in the command below.
 
 ```bash
 mkdir -p .honeyprint/pcap
