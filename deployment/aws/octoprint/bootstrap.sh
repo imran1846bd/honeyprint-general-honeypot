@@ -31,7 +31,7 @@ apt-get update
 printf 'wireshark-common wireshark-common/install-setuid boolean false\n' | debconf-set-selections
 systemctl mask --now nginx.service || true
 apt-get install -y --no-install-recommends ca-certificates curl git iproute2 nftables \
-    python3 python3-venv python3-dev build-essential tcpdump tshark openssl nginx util-linux
+    python3 python3-venv python3-dev build-essential tcpdump tshark openssl nginx util-linux ffmpeg
 if [[ $backup_mode == s3 ]]; then
     if ! aws --version 2>&1 | grep -q '^aws-cli/2\.'; then
         apt-get install -y --no-install-recommends unzip

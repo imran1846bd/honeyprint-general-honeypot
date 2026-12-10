@@ -189,6 +189,8 @@ class OctoPrintEnvironment:
                     if camera_port:
                         webcam['stream'] = '/webcam/stream'
                     settings['plugins']['classicwebcam'] = webcam
+                    if ffmpeg := shutil.which('ffmpeg'):
+                        settings['webcam'] = {'ffmpeg': ffmpeg}
                 elif camera_source!='auto' or camera_port:
                     raise ValueError('Video camera source requires the selected OctoPrint source camera helper')
             else:
