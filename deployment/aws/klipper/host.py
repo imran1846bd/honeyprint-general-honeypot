@@ -12,7 +12,7 @@ import tempfile
 from urllib.request import build_opener, ProxyHandler, Request
 
 from deployment.aws.klipper.common import (CONFIG, DECOY_LISTEN_PORTS, DECOY_PORTS, MOUNT, ROOT, atomic_json, capture_filter, config,
-    external_interface, initialize, lock, output, read_json, require_mount, run, validate)
+    dashboard_public_ip, external_interface, initialize, lock, output, read_json, require_mount, run, validate)
 
 
 def metadata(path):
@@ -234,6 +234,8 @@ def firewall():
         if output('ss', '-ltnH', f'( sport = :{port} )'):
             raise RuntimeError(f'TCP {port} already serves another process.')
     allowed = [80, 443, 8080, *(DECOY_PORTS[name] for name in sorted(enabled))]
+    if dashboard_public_ip():
+        allowed.append(8090)
     forbidden = sorted(({8883, 7125, 8090, *DECOY_PORTS.values()} - set(allowed))
                        | {DECOY_LISTEN_PORTS['telnet']})
     ports = lambda values: '{ ' + ', '.join(map(str, values)) + ' }'

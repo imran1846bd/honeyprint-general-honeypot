@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from dashboard.server import create_server
 from deployment.aws.klipper.capture import disk
-from deployment.aws.klipper.common import ROOT, config, now, read_json, require_mount
+from deployment.aws.klipper.common import ROOT, config, dashboard_public_ip, now, read_json, require_mount
 from deployment.aws.klipper.evidence import DAY, WEEK
 
 HOST = re.compile(r'(localhost|127\.0\.0\.1|\[::1\])(?::[1-9][0-9]{0,4})?')
@@ -67,7 +67,9 @@ class Monitor:
     def handle(self, handler, method):
         host = handler.headers.get('Host', '')
         route = urlsplit(handler.path)
-        if not HOST.fullmatch(host) or route.netloc or route.scheme or len(handler.path) > 2048:
+        public_ip = dashboard_public_ip()
+        valid_host = HOST.fullmatch(host) or (public_ip and host == f'{public_ip}:8090')
+        if not valid_host or route.netloc or route.scheme or len(handler.path) > 2048:
             self.send(handler, 400, 'Invalid dashboard request')
             return True
         handler.monitor_session = None
@@ -194,7 +196,8 @@ def main():
     runtime = ROOT / 'interaction_logs'
     with create_server(runtime / 'events.sqlite3', alerts=runtime / 'analysis.sqlite3',
                        predictions=runtime / 'analysis.sqlite3',
-                       access=Monitor(ROOT, config())) as server:
+                       access=Monitor(ROOT, config()),
+                       host='0.0.0.0' if dashboard_public_ip() else '127.0.0.1') as server:
         server.serve_forever()
 
 

@@ -180,3 +180,34 @@ Restrict evidence according to your research approval and retention policy. Host
 - [ ] Complete a representative print on the chosen EC2 type, then confirm reboot and backup recovery in your environment.
 
 See [implementation status](docs/KLIPPER_IMPLEMENTATION_STATUS.md) for the checks run with this source and the checks that still require AWS.
+
+## Update the General framework deployment
+
+Allow an active print to finish, then update the existing checkout. This reuses the mounted evidence disk and its UTC week numbering.
+
+```bash
+cd ~/honeyprint-general-honeypot &&
+git pull --ff-only origin klipper &&
+findmnt --mountpoint /data/honeyprint &&
+sudo bash deployment/aws/klipper/update.sh --no-s3 --enable-decoys &&
+sudo bash deployment/aws/klipper/verify.sh
+```
+
+For a new checkout use `git clone --branch klipper --single-branch https://github.com/imran1846bd/honeyprint-general-honeypot.git`, then follow the storage and bootstrap steps above. Bootstrap requires Docker and prepares the rootless engine and pinned AVR simulator image.
+
+## Direct logs on port 8090
+
+Mainsail is available at PUBLIC_IP:8080. To open the General logs dashboard directly at PUBLIC_IP:8090, replace PUBLIC_IP below with the instance public IPv4 address. Enable Security Group TCP 8090 ingress from your workstation's public IP (/32). No dashboard login is required, so anyone with access can view, export and clear interaction logs.
+
+```bash
+printf '%s\n' PUBLIC_IP | sudo tee /etc/honeyprint-klipper/dashboard-public-ip >/dev/null
+sudo chmod 0644 /etc/honeyprint-klipper/dashboard-public-ip
+cd /opt/honeyprint-klipper/current &&
+sudo .venv/bin/python -m deployment.aws.klipper.host firewall &&
+sudo systemctl restart klipper-monitor.service &&
+sudo bash deployment/aws/klipper/verify.sh
+```
+
+Update this file when the public IPv4 address changes. Removing the file, applying the firewall and restarting the monitor restores loopback access.
+
+Packet capture stays on the external interface and excludes administrative SSH and dashboard traffic. The capture default is 96 bytes per packet, so packets can have truncated payloads. Daily PCAPs and weekly archives remain under `/data/honeyprint/klipper`. The Network evidence page links finalized files for download.

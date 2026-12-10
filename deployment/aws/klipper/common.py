@@ -223,3 +223,10 @@ def week_for(date, start):
 def week_dates(week, start):
     first = start + timedelta(days=(week - 1) * 7)
     return [first + timedelta(days=offset) for offset in range(7)]
+
+
+def dashboard_public_ip():
+    path = CONFIG.with_name('dashboard-public-ip')
+    if not path.exists():
+        return None
+    return str(ipaddress.IPv4Address(path.read_text().strip()))

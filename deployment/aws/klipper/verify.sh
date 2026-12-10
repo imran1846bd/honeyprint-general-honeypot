@@ -90,7 +90,8 @@ grep -qi mainsail <<< "$mainsail"
 systemctl is-active --quiet klipper-https.service
 [[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/api/events) == 200 ]]
 [[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/) == 200 ]]
-[[ $(ss -ltnH '( sport = :8090 )' | awk '{print $4}') == 127.0.0.1:8090 ]]
+dashboard_bind=$(.venv/bin/python -c 'from deployment.aws.klipper.common import dashboard_public_ip; print("0.0.0.0:8090" if dashboard_public_ip() else "127.0.0.1:8090")')
+[[ $(ss -ltnH '( sport = :8090 )' | awk '{print $4}') == "$dashboard_bind" ]]
 python3 - <<'PY_SERVICES'
 import socket
 import time

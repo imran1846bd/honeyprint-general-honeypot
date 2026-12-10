@@ -245,6 +245,6 @@ if ! systemctl start klipper-https.service || ! "$base/current/deployment/aws/kl
     echo 'Public Klipper stopped because deployment verification failed. Capture remains independent.' >&2
     exit 1
 fi
-echo 'Klipper Mainsail is on TCP 80, 8080 and HTTPS 443. Dashboard 127.0.0.1:8090 is accessible through SSM.'
-echo 'The private dashboard opens without a login through an SSH or SSM tunnel.'
+echo 'Klipper Mainsail is on TCP 80, 8080 and HTTPS 443. Dashboard uses TCP 8090; dashboard-public-ip enables direct access.'
+echo 'The interaction dashboard opens without a login.'
 echo 'Capture, evidence archives, and deployment state are under /data/honeyprint/klipper.'
