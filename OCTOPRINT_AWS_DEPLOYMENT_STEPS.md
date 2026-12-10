@@ -8,10 +8,13 @@ Use a dedicated Ubuntu Server 24.04 LTS x86-64 instance with at least 2 vCPUs, 4
 
 Start with Security Group ingress for your investigator on **8080** and **443**. nginx also serves TCP 80 if you open it for the study. Use SSM for administration, or restrict administrative SSH on 22 to authorized sources. Keep 8081, 8082, and 8090 private.
 
-Transfer the reviewed package into an EC2 working directory. Bootstrap installs immutable application releases under `/opt/honeyprint-octoprint/current`. Install from the transferred folder.
+Clone the `octoprint` branch on the EC2 instance. Bootstrap uses the checked-out Git commit to create an application release under `/opt/honeyprint-octoprint/current`.
 
 ```bash
-cd ~/HoneyPrint-OctoPrint-EC2
+sudo apt-get update
+sudo apt-get install -y git
+git clone --branch octoprint --single-branch https://github.com/imran1846bd/honeyprint-general-honeypot.git
+cd ~/honeyprint-general-honeypot
 lsblk -o NAME,PATH,SIZE,FSTYPE,MODEL,SERIAL,MOUNTPOINTS
 ```
 
@@ -25,6 +28,20 @@ sudo bash deployment/aws/octoprint/status.sh
 sudo bash deployment/aws/octoprint/verify.sh
 ```
 
+## Update an existing local-only deployment
+
+Allow any active print to finish before upgrading. The update restarts OctoPrint and reuses the mounted evidence volume, installed configuration, and deployment week numbering.
+
+```bash
+cd ~/honeyprint-general-honeypot &&
+git pull --ff-only origin octoprint &&
+findmnt --mountpoint /data/honeyprint &&
+sudo bash deployment/aws/octoprint/update.sh --no-s3 --enable-decoys &&
+sudo bash deployment/aws/octoprint/verify.sh
+```
+
+The example enables SSH, Telnet, and MQTT on deployments that use those decoys. Omit `--enable-decoys` to leave the saved choices in place.
+
 For optional S3 backup on a new deployment, choose a unique deployment ID, configure the EC2 role and private versioned bucket using the [IAM template](deployment/aws/octoprint/iam-policy.example.json) and [bucket policy](deployment/aws/octoprint/bucket-policy.example.json), and pass `--file /path/to/config.json --s3-bucket BUCKET --region REGION` instead of `--no-s3`. Use the [deployment configuration](deployment/aws/octoprint/config.example.json) as the starting point. S3 uploads use `honeyprint/octoprint/DEPLOYMENT_ID/` with the default prefix.
 
 ## Web interface and evidence dashboard
@@ -32,6 +49,8 @@ For optional S3 backup on a new deployment, choose a unique deployment ID, confi
 OctoPrint serves on TCP 8080 and 443 through nginx, with the backend on 127.0.0.1:8081. Bootstrap can generate a self-signed certificate for the instance's public IP. Install a trusted certificate pair at `/etc/honeyprint-octoprint/tls/server.crt` and `server.key` before using public TLS with a regular browser. The webcam stays on loopback 8082 and is available through nginx.
 
 On first EC2 startup the app generates a random OctoPrint administrator password. Retrieve the initial credentials from `/data/honeyprint/octoprint/interaction_logs/octo_01/credentials.json` in an authorized SSM session and change the password in OctoPrint. Administrator access to the evidence dashboard uses a separate account.
+
+Bootstrap installs FFmpeg. With the bundled webcam enabled in `/etc/honeyprint-octoprint/app.env`, OctoPrint takes snapshots from `http://127.0.0.1:8082/snapshot` and uses FFmpeg to render timelapses. In the OctoPrint **Timelapse** tab, select **Timed** and save before starting a print. `verify.sh` checks both the snapshot and the configured renderer.
 
 Forward the dashboard with AWS CLI and the Session Manager plugin, substituting the instance ID and region.
 
@@ -51,7 +70,7 @@ sudo bash deployment/aws/octoprint/update-geoip.sh
 - Edit the package's [OctoPrint platform settings](configs/platforms/octoprint.yaml) for the native printer and firmware options. Run the bootstrap on the updated package to apply them.
 - The optional SSH, Telnet, and MQTT decoys are off initially. If enabling any, set the matching flags in the deployment configuration and app.env before exposing the corresponding ports. Their research ports are 2223, 23, and 1883, respectively.
 - The evidence mount is `/data/honeyprint`. The OctoPrint subtree is `/data/honeyprint/octoprint/`. Interaction SQLite databases and retained uploads are in `interaction_logs/`. Active and closed PCAP segments go to `active/` and `segments/`. Final captures go to `pcap/octoprint_week_N/`, and weekly archives to `archives/`. The dashboard password store is in `admin/`.
-- Week numbering begins on the persistent UTC start date in `deployment.json`. Keep the EBS volume and its contents for a redeploy. For a new release, transfer the newer package and run `sudo bash install-ec2.sh` from that folder to reuse the installed configuration.
+- Week numbering begins on the persistent UTC start date in `deployment.json`. Keep the EBS volume and its contents when updating the deployment.
 - Use `sudo bash deployment/aws/octoprint/reset-admin.sh` to recover the dashboard password. Use `sudo bash deployment/aws/octoprint/archive-now.sh` to run finalization and `sudo bash deployment/aws/octoprint/retry-upload.sh` for a configured S3 backup.
 
 Commission the capture with a controlled request from outside EC2 and check counters and the resulting PCAP on the chosen ENI. Confirm instance sizing, systemd recovery, and optional S3 access in AWS.

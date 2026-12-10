@@ -43,8 +43,11 @@ if [[ ${1:-} == gate ]]; then exit 0; fi
 .venv/bin/python - <<'PY'
 import http.client
 import json
+import os
 from pathlib import Path
 from time import monotonic, sleep
+
+import yaml
 
 from deployment.env_config import read_env
 
@@ -86,6 +89,12 @@ while monotonic() < deadline:
     sleep(1)
 else:
     raise SystemExit('OctoPrint did not become ready. Review journalctl -u octoprint-app.')
+
+if values.get('HONEYPRINT_CAMERA_ENABLED', 'false').lower() == 'true':
+    native_config = yaml.safe_load(credentials_path.with_name('config.yaml').read_text())
+    renderer = native_config.get('webcam', {}).get('ffmpeg')
+    if not renderer or not Path(renderer).is_file() or not os.access(renderer, os.X_OK):
+        raise SystemExit('OctoPrint Timelapse requires an executable FFmpeg in its native configuration.')
 PY
 for port in 80 8080; do
     curl --noproxy '*' --max-time 5 -fsS -o /dev/null "http://127.0.0.1:$port/"
@@ -114,6 +123,17 @@ if settings.get('HONEYPRINT_CAMERA_ENABLED', 'false').lower() != 'true':
     raise SystemExit(0)
 if addresses != ['127.0.0.1:8082']:
     raise SystemExit('OctoPrint webcam is enabled but its listener is missing on TCP 8082.')
+
+connection = http.client.HTTPConnection('127.0.0.1', 8082, timeout=5)
+try:
+    connection.request('GET', '/snapshot')
+    with connection.getresponse() as response:
+        if (response.status != 200
+                or response.headers.get_content_type() != 'image/jpeg'
+                or response.read(2) != b'\xff\xd8'):
+            raise SystemExit('OctoPrint webcam did not serve a JPEG snapshot on loopback TCP 8082.')
+finally:
+    connection.close()
 
 for port in (80, 8080):
     connection = http.client.HTTPConnection('127.0.0.1', port, timeout=5)

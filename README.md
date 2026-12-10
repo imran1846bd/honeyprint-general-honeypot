@@ -13,9 +13,11 @@ Use this package on a dedicated Ubuntu 24.04 x86-64 EC2 instance. Start with the
 | Optional S3 namespace | `honeyprint/octoprint/DEPLOYMENT_ID/` |
 | Instance configuration | [config.example.json](deployment/aws/octoprint/config.example.json) |
 
-Transfer the directory with its files intact and run the following from the package root after preparing storage. Use `--no-s3` for a new local-only deployment.
+Clone the `octoprint` branch and run the following from the checkout after preparing storage. Use `--no-s3` for a new local-only deployment.
 
 ```bash
+git clone --branch octoprint --single-branch https://github.com/imran1846bd/honeyprint-general-honeypot.git
+cd honeyprint-general-honeypot
 sudo bash install-ec2.sh --no-s3
 sudo bash deployment/aws/octoprint/verify.sh
 ```
