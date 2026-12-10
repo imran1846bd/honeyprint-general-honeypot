@@ -90,8 +90,8 @@ pin=$(openssl x509 -in /etc/honeyprint-octoprint/tls/server.crt -pubkey -noout |
 curl --noproxy '*' --max-time 5 --insecure --pinnedpubkey "sha256//$pin" -fsS -o /dev/null \
     https://127.0.0.1/
 systemctl is-active --quiet octoprint-https.service
-[[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/api/events) == 200 ]]
-[[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/) == 200 ]]
+[[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/api/events) == 401 ]]
+[[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/) == 303 ]]
 [[ $(ss -ltnH '( sport = :8090 )' | awk '{print $4}') == 127.0.0.1:8090 ]]
 [[ $(ss -ltnH '( sport = :8081 )' | awk '{print $4}') == 127.0.0.1:8081 ]]
 .venv/bin/python - <<'PY'

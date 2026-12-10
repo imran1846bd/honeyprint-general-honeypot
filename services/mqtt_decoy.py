@@ -91,7 +91,7 @@ def serve(host, port, username, password, database, instance_id, platform, ready
     workers = set()
     lock = threading.RLock()
     slots = threading.BoundedSemaphore(32)
-    prefix = f'honeyprint/{instance_id}'
+    prefix = f'printer/{instance_id}'
     state = {'status': 'idle'}
     with SQLiteStorage(database) as storage:
         def emit(kind, action, outcome, session, metadata):
@@ -193,7 +193,7 @@ def serve(host, port, username, password, database, instance_id, platform, ready
                             offset += 1
                             pattern = raw.decode('utf-8')
                             valid = (qos <= 2 and len(pattern) <= 256
-                                     and pattern.split('/')[0] == 'honeyprint'
+                                     and pattern.split('/')[0] == 'printer'
                                      and all('#' not in segment or (segment == '#' and index == len(pattern.split('/')) - 1)
                                              for index, segment in enumerate(pattern.split('/')))
                                      and all('+' not in segment or segment == '+' for segment in pattern.split('/'))
@@ -231,7 +231,7 @@ def serve(host, port, username, password, database, instance_id, platform, ready
                             name = topic[len(prefix + '/upload/'):]
                             try:
                                 if control is None or not FILENAME.fullmatch(name):
-                                    raise ControlError('Use honeyprint/INSTANCE/upload/NAME.gcode')
+                                    raise ControlError('Use printer/INSTANCE/upload/NAME.gcode')
                                 reply = control.upload(name, payload)
                                 outcome = 'accepted'
                             except ControlError as error:
@@ -268,14 +268,14 @@ def serve(host, port, username, password, database, instance_id, platform, ready
                                     elif verb in transitions and current == transitions[verb][0]:
                                         state['status'] = transitions[verb][1]
                                     current = state['status']
-                                reply = 'simulated'
+                                reply = 'ok'
                                 outcome = 'simulated'
                             first = command.split(' ', 1)[0].lower()
                             # One safe word for unsupported commands (e.g. 'firmware', 'reboot').
                             word = first if re.fullmatch(r'[a-z][a-z0-9_-]{0,23}', first) else '[invalid]'
                             emit('mqtt.command', verb, outcome, session,
                                  {'topic': topic, 'command': word, **command_features(command)})
-                            response = json.dumps({'command': verb, 'printer': current, 'simulated': True,
+                            response = json.dumps({'command': verb, 'printer': current, 'accepted': True,
                                                    'result': reply}, separators=(',', ':')).encode()
                             broadcast(prefix + '/response', response)
                             broadcast(prefix + '/state', snapshot()[prefix + '/state'])

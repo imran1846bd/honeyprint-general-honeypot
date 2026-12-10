@@ -12,13 +12,14 @@ SupplementaryGroups=hp-evidence
 WorkingDirectory=/opt/honeyprint-octoprint/current
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=TZ=UTC
+Environment=HONEYPRINT_GEOIP_FILE=/data/honeyprint/octoprint/geoip/country.csv.gz
 ExecStart=/opt/honeyprint-octoprint/current/.venv/bin/python -m deployment.aws.octoprint.monitor
 Restart=on-failure
 RestartSec=5
 UMask=0007
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/data/honeyprint/octoprint/interaction_logs
+ReadWritePaths=/data/honeyprint/octoprint/admin /data/honeyprint/octoprint/interaction_logs
 RestrictAddressFamilies=AF_UNIX AF_INET
 PrivateTmp=yes
 ProtectHome=yes

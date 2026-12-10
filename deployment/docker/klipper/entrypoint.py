@@ -12,6 +12,35 @@ except ModuleNotFoundError:  # The Docker image copies this module to /settings.
     from settings import resolve_klipper_settings
 
 
+PACE='0.7'
+# At 250000 baud the emulated 8 MHz AVR has ~320 cycles per received byte; while
+# step interrupts run, its UART overruns, bytes are lost and retransmitted late
+# ("Timer too close"). 125000 divides 8 MHz exactly (UBRR=3) and doubles that margin.
+# The firmware is built with the same CONFIG_SERIAL_BAUD (see Dockerfile).
+BAUD='125000'
+# Mainsail warns when these standard macros are missing (it uses them for its
+# pause / resume / cancel buttons). Same shape as the stock mainsail.cfg macros.
+MACROS='''[gcode_macro PAUSE]
+description: Pause the actual running print
+rename_existing: PAUSE_BASE
+gcode:
+    PAUSE_BASE
+
+[gcode_macro RESUME]
+description: Resume the actual running print
+rename_existing: RESUME_BASE
+gcode:
+    RESUME_BASE
+
+[gcode_macro CANCEL_PRINT]
+description: Cancel the actual running print
+rename_existing: CANCEL_PRINT_BASE
+gcode:
+    TURN_OFF_HEATERS
+    CANCEL_PRINT_BASE
+'''
+
+
 def printer_config(profile, settings=None):
     native = resolve_klipper_settings(settings)
     motion = native['motion']
@@ -83,6 +112,7 @@ enable_force_move: True
 gcode:
     SET_KINEMATIC_POSITION X=0 Y=0 Z=0
 ''')
+    sections.append(MACROS)
     return '\n'.join(sections)
 
 
@@ -109,17 +139,29 @@ cors_domains:
 enable_object_processing: False
 ''')
     stopping=threading.Event()
-    # SIGUSR1 = press the simulated board's reset button. Klipper's FIRMWARE_RESTART
-    # cannot reset the emulated AVR (no DTR on a pty), so after an MCU shutdown the
-    # HoneyPrint adapter asks for this reset and then restarts the Klipper host.
+    # A pseudoterminal has no physical reset line. Restart the AVR and its
+    # serial client together, keeping Moonraker and its live database running.
     reset=threading.Event()
     for sig in (signal.SIGTERM,signal.SIGINT):signal.signal(sig,lambda *_:stopping.set())
     signal.signal(signal.SIGUSR1,lambda *_:reset.set())
     children=[];logs=[]
+
+    def terminate(child):
+        if child.poll() is None:
+            child.terminate()
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=5)
+
     try:
-        # Simulate the firmware's 8 MHz oscillator at real-time pace.
-        # This leaves host CPU headroom without skewing Klipper's time bases.
-        commands=[('/opt/klippy-env/bin/python','/bridge.py','-s','8000000','-r','1','/opt/klipper/out/klipper.elf'),
+        # The emulator cannot hold a full 8 MHz in real time (it reaches ~7.6-7.9 MHz and
+        # jitters with VM scheduling). At pace 1.0 its clock speeds up and slows down
+        # unpredictably, Klipper's clock prediction drifts, and step timers land in the
+        # past ("Timer too close"). A pace it can always sustain keeps the clock linear;
+        # Klipper measures the real rate, so motion and heating stay consistent.
+        commands=[('/opt/klippy-env/bin/python','/bridge.py','-s','8000000','-b',BAUD,'-r',PACE,'/opt/klipper/out/klipper.elf'),
                   ('/opt/klippy-env/bin/python','/opt/klipper/klippy/klippy.py',str(root/'config/printer.cfg'),'-a','/tmp/klippy.sock','-l',str(root/'logs/klippy.log')),
                   ('/opt/moonraker-env/bin/moonraker','-d',str(root),'-c',str(root/'config/moonraker.conf'),'-l',str(root/'logs/moonraker.log'))]
         for name,command in zip(('avr','host','api'),commands):
@@ -128,12 +170,11 @@ enable_object_processing: False
         while not stopping.wait(.2):
             if reset.is_set():
                 reset.clear()
-                avr=children[0]
-                if avr.poll() is None:
-                    avr.terminate()
-                    try: avr.wait(timeout=10)
-                    except subprocess.TimeoutExpired: avr.kill();avr.wait(timeout=5)
+                terminate(children[1])
+                terminate(children[0])
+                Path('/tmp/pseudoserial').unlink(missing_ok=True)
                 children[0]=subprocess.Popen(commands[0],stdout=logs[0],stderr=subprocess.STDOUT)
+                children[1]=subprocess.Popen(commands[1],stdout=logs[1],stderr=subprocess.STDOUT)
                 continue
             if any(child.poll() is not None for child in children):
                 raise RuntimeError('A Klipper stack component stopped')
@@ -142,8 +183,7 @@ enable_object_processing: False
         for child in reversed(children):
             if child.poll() is None:child.terminate()
         for child in reversed(children):
-            try:child.wait(timeout=10)
-            except subprocess.TimeoutExpired:child.kill();child.wait(timeout=5)
+            terminate(child)
         for log in logs:log.close()
 
 

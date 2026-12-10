@@ -63,6 +63,7 @@ for directory in state active segments pcap archives collector_logs analysis upl
     install -d -o hp-capture -g hp-evidence -m 2750 "$data/$directory"
 done
 install -d -o hp-octoprint -g hp-interactions -m 2770 "$data/interaction_logs"
+install -d -o hp-monitor -g hp-monitor -m 0700 "$data/admin"
 python3 -m deployment.aws.octoprint.host configure "$@"
 python3 -m deployment.aws.octoprint.host prepare-https
 install -m 0644 deployment/aws/octoprint/nginx.conf "$settings/nginx.conf"
@@ -75,8 +76,8 @@ chmod 0644 "$data/deployment.json"
 # stays on EBS and is never copied into the release.
 release=$(mktemp -d "$base/releases/release-XXXXXXXX")
 chmod 0755 "$release"
-git -c "safe.directory=$repo" ls-files --cached --others --exclude-standard -z |
-    sort -zu | tar --null --no-recursion -cf - -T - |
+# The package manifest contains only reviewed source files.
+tar --verbatim-files-from --no-recursion -cf - -T "$repo/EC2-SOURCE-FILES" |
     tar --no-same-owner --no-same-permissions -xf - -C "$release"
 install -d -m 0755 "$release/.honeyprint"
 install -d -o hp-octoprint -g hp-interactions -m 0700 "$release/.honeyprint/launch"
@@ -106,7 +107,17 @@ chmod 0755 "$launcher"
 grep '^_HONEYPRINT_' "$scratch/octoprint.env" > "$scratch/engine.env" || true
 
 if [[ ! -e $settings/app.env ]]; then
-    install -m 0640 -o root -g hp-interactions deployment/aws/octoprint/app.env.example "$settings/app.env"
+    .venv/bin/python - <<'PY_ENV' > "$scratch/app.env"
+from pathlib import Path
+from deployment.aws.octoprint.common import config
+
+template = Path('deployment/aws/octoprint/app.env.example').read_text()
+for name, enabled in config()['decoys'].items():
+    flag = f'HONEYPRINT_{name.upper()}_ENABLED='
+    template = template.replace(flag + 'false', flag + str(enabled).lower())
+print(template, end='')
+PY_ENV
+    install -m 0640 -o root -g hp-interactions "$scratch/app.env" "$settings/app.env"
 fi
 .venv/bin/python - <<'PY'
 from pathlib import Path
@@ -144,6 +155,7 @@ with SQLiteStorage(runtime / 'events.sqlite3'), AlertStore(runtime / 'analysis.s
 with closing(open_store(runtime / 'analysis.sqlite3')):
     pass
 PY
+runuser -u hp-monitor -- "$release/.venv/bin/python" -m deployment.aws.octoprint.admin initialize
 runuser -u hp-capture -g hp-evidence -- env AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null \
     "$release/.venv/bin/python" - <<'PY'
 from deployment.aws.octoprint.backup import S3Backup
@@ -176,4 +188,5 @@ if ! systemctl start octoprint-https.service || ! "$base/current/deployment/aws/
     exit 1
 fi
 echo 'OctoPrint is on TCP 80, 8080 and HTTPS 443; dashboard is private on 127.0.0.1:8090.'
+echo 'The private dashboard requires a password change on first sign-in.'
 echo 'Capture, evidence archives and deployment state are under /data/honeyprint/octoprint.'

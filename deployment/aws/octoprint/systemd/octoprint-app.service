@@ -14,12 +14,13 @@ Group=hp-interactions
 WorkingDirectory=/opt/honeyprint-octoprint/current
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=TZ=UTC
-Environment=HONEYPRINT_CAMERA_ENABLED=true
+Environment=_HONEYPRINT_OCTOPRINT_EC2_PROXY=1
+Environment=_HONEYPRINT_OCTOPRINT_RANDOM_BOOTSTRAP=1
 Environment=_HONEYPRINT_OCTOPRINT_CAMERA_PORT=8082
 Environment=HOME=/data/honeyprint/octoprint/interaction_logs
 EnvironmentFile=/etc/honeyprint-octoprint/engine.env
 ExecStartPre=+/opt/honeyprint-octoprint/current/deployment/aws/octoprint/verify.sh gate start
-ExecStart=/opt/honeyprint-octoprint/current/.venv/bin/python quickstart.py --env-file /etc/honeyprint-octoprint/app.env --no-bootstrap
+ExecStart=/opt/honeyprint-octoprint/current/.venv/bin/python quickstart.py --env-file /etc/honeyprint-octoprint/app.env --no-bootstrap --preserve-evidence
 Restart=on-failure
 RestartSec=12
 TimeoutStopSec=75
@@ -28,7 +29,7 @@ UMask=0007
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/opt/honeyprint-octoprint/current/.honeyprint/launch /data/honeyprint/octoprint/interaction_logs
-InaccessiblePaths=-/home -/root -/run/docker.sock -/run/dbus/system_bus_socket -/run/systemd/resolve -/run/containerd -/data/honeyprint/octoprint/active -/data/honeyprint/octoprint/segments -/data/honeyprint/octoprint/pcap -/data/honeyprint/octoprint/archives
+InaccessiblePaths=-/home -/root -/run/docker.sock -/run/dbus/system_bus_socket -/run/systemd/resolve -/run/containerd -/data/honeyprint/octoprint/admin -/data/honeyprint/octoprint/active -/data/honeyprint/octoprint/segments -/data/honeyprint/octoprint/pcap -/data/honeyprint/octoprint/archives
 PrivateTmp=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

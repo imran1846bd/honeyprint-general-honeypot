@@ -12,6 +12,7 @@ from urllib.request import urlopen
 
 from core.config_loader import load_config
 from deployment.control import ControlServer
+from telemetry.interaction_capture import is_interaction
 from telemetry.normalizer import normalize_event
 from telemetry.sqlite_storage import SQLiteStorage
 
@@ -24,7 +25,7 @@ def prepare_image():
     subprocess.run(['docker', 'build', '-t', IMAGE, str(SOURCE)], check=True)
 
 
-def run(config_path, runtime):
+def run(config_path, runtime, local_ready_file=None):
     config = load_config(config_path)
     instance, = config['instances']
     settings = config['runtime']
@@ -50,8 +51,16 @@ def run(config_path, runtime):
     read_errors = []
     ready = False
     try:
+        if local_ready_file is not None:
+            with SQLiteStorage(database, timeout=timeout):
+                pass
         from core.profile_loader import load_profile
+        from core.stock_gcode import FOLDER, LONG_JOB_MIN_HEIGHT, printable, stock_files
         profile = load_profile(instance['printer_profile'])
+        volume = profile['volume']
+        long_jobs = min(volume['width'], volume['depth']) >= 210 and volume['height'] >= LONG_JOB_MIN_HEIGHT
+        activity = (settings['activity_enabled'] and profile['heated_bed']
+                    and min(volume['width'], volume['depth']) >= 210 and volume['height'] >= 12)
         env = os.environ.copy()
         env['HONEYPRINT_API_KEY'] = env['HONEYPRINT_MAIN_API_KEY']
         command = [
@@ -62,6 +71,9 @@ def run(config_path, runtime):
             '--env', 'HONEYPRINT_API_KEY',
             '--env', f"HONEYPRINT_PRINTER_NAME={profile['name']}",
             '--env', 'HONEYPRINT_STORAGE_DIR=/app/data/octo',
+            '--mount', f'type=bind,source={FOLDER},target=/app/stock,readonly',
+            '--env', 'HONEYPRINT_STOCK_FILES=' + json.dumps([path.name for path in stock_files(octoprint=long_jobs)]),
+            '--env', 'HONEYPRINT_AUTO_FILES=' + json.dumps(printable(octoprint=long_jobs) if activity else []),
         ]
         for flag in ('capture_requests', 'capture_commands', 'capture_state_changes'):
             command.extend(['--env', f'HONEYPRINT_{flag.upper()}={int(config["telemetry"][flag])}'])
@@ -77,7 +89,8 @@ def run(config_path, runtime):
                     for line in log_process.stdout:
                         if line.startswith(PREFIX):
                             observation = json.loads(line[len(PREFIX):])
-                            storage.write_batch([normalize_event(observation, **identity)])
+                            if local_ready_file is None or is_interaction(observation):
+                                storage.write_batch([normalize_event(observation, **identity)])
             except Exception as error:
                 read_errors.append(error)
 
@@ -91,13 +104,16 @@ def run(config_path, runtime):
                     read_errors[0] if read_errors else None)
             if not ready:
                 try:
-                    with urlopen(url, timeout=1):
+                    with urlopen(url + ('/api/version' if local_ready_file else ''), timeout=1):
                         pass
                 except OSError:
                     if time.monotonic() >= deadline:
                         raise RuntimeError(f'OctoPrint Main did not respond at {url}') from None
                 else:
-                    lifecycle('start')
+                    if local_ready_file:
+                        local_ready_file.touch(exist_ok=False)
+                    else:
+                        lifecycle('start')
                     ready = True
                     print(f"{instance['id']}: ready; platform=octoprint-main; {url}", flush=True)
             stopping.wait(0.25)
@@ -112,7 +128,7 @@ def run(config_path, runtime):
                     log_process.terminate()
                 log_process.wait(timeout=5)
                 log_process.stdout.close()
-            if ready:
+            if ready and local_ready_file is None:
                 lifecycle('stop')
         finally:
             control.close()
@@ -122,5 +138,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('config', type=Path)
     parser.add_argument('runtime', type=Path)
+    parser.add_argument('--local-ready-file', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    run(args.config, args.runtime)
+    run(args.config, args.runtime, args.local_ready_file)

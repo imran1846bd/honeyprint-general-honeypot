@@ -253,7 +253,8 @@ def describe_event(event):
     verdict = _verdict(rule_label(event), 'rule')
     am = am_detail(event)
     classification = '' if protocol_error(event) else _text(verdict) + ' [rule]'
-    return {'attack_classification': classification, 'process_mapping': am['label'],
+    channel = 'TCP probe' if event['event_type'] == 'network.connection' else event.get('source', '')
+    return {'attack_classification': classification, 'process_mapping': am['label'], 'channel': channel,
             'am': am, 'verdict': verdict}
 
 

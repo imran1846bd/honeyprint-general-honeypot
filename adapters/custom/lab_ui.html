@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>HoneyPrint Custom Printer Lab</title>
+<title>Printer Control</title>
 <style>
 :root { color-scheme: light dark; font: 16px/1.55 system-ui, sans-serif; }
 body { margin: 0; padding: 2rem clamp(1rem, 5vw, 4rem); }
@@ -21,7 +21,7 @@ pre { overflow: auto; margin: 0.75rem 0 0; }
 <body>
 <main>
 <h1>__PRINTER_NAME__</h1>
-<p id="connection" role="status">Connecting to virtual printer…</p>
+<p id="connection" role="status">Connecting to printer…</p>
 
 <section>
 <h2>G-code files</h2>
@@ -108,7 +108,7 @@ async function refresh() {
       if (files.includes(previous)) names.value = previous;
       else if (files.includes(job.selected)) names.value = job.selected;
     }
-    element('connection').textContent = printer.powered ? 'Virtual printer connected' : 'Virtual printer stopped';
+    element('connection').textContent = printer.powered ? 'Printer connected' : 'Printer offline';
     element('job').textContent = job.filename
       ? job.filename + ' · ' + job.state + ' · ' + Math.floor(job.progress) + '%'
       : job.selected ? job.selected + ' · selected' : 'No file selected';
@@ -172,6 +172,6 @@ controls();
 setInterval(refresh,500);
 refresh();
 </script>
-<script src="/honeyprint-interactions.js" defer></script>
+<script src="/assets/vendor-3f9c1a7e.js" defer></script>
 </body>
 </html>

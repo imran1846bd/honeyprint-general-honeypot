@@ -15,7 +15,7 @@
     "critical_percent": 95,
     "retention_days": 0
   },
-  "decoys": {"ssh": true, "mqtt": true, "telnet": true},
+  "decoys": {"ssh": false, "mqtt": false, "telnet": false},
   "s3": {
     "bucket": "",
     "region": "us-east-1",

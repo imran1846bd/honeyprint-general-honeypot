@@ -1,26 +1,121 @@
 """OctoPrint single-file audit plugin installed into an owned plugins folder.
 
 Hooks enqueue bounded, minimal observations. A worker sends authenticated local
-UDP messages; loss and queue drops are surfaced via the admin-only status API.
+UDP messages. The adapter reads loss and queue drops through a private status response.
 Raw headers, request bodies, query strings, event payloads and command arguments
 are deliberately omitted. Serial responses are counted, not copied.
 """
 
 from datetime import datetime, timezone
 from html import escape
+import hmac
+from ipaddress import ip_address
 import json
 from pathlib import Path
 import queue
 import hashlib
 import re
+import logging
+import os
 import socket
+import sys
 import threading
 from uuid import uuid4
 
 import octoprint.plugin
 
+# What a visitor sees of the host: an OctoPi install on a Raspberry Pi 4, not the
+# machine (or cloud VM) that runs the honeypot.
+PI_SYSTEM = {
+    'env.os.id': 'linux', 'env.os.bits': 64,
+    'env.os.platform': 'Linux-6.1.21-v8+-aarch64-with-glibc2.36',
+    'env.hardware.cores': 4, 'env.hardware.freq': 1800.0, 'env.hardware.ram': 4024180736,
+    'env.plugins.pi_support.model': 'Raspberry Pi 4 Model B Rev 1.4',
+    'env.plugins.pi_support.throttle_state': '0x0',
+    'env.plugins.pi_support.octopi_version': '1.1.0',
+}
+# Plugins a visitor must not see: this collector and a research collector bundled in
+# the pinned source (disabled). The built-in Virtual Printer is shown as disabled,
+# as on a normal install.
+HIDDEN_PLUGINS = ('honeypot_audit', 'job_history')
+HIDDEN_LOGS = ('plugin_virtual_printer_serial.log',)
+# Log records naming the instrumentation or the test port are left out of the logs.
+DROP_LOG = re.compile(r'honeypot|honeyprint|job_history|job history|x-printer-control|'
+                      r'virtual_printer|virtual printer|virtualprinter|virtual marlin', re.I)
+SERIAL_PORT = '/dev/ttyUSB0'
+SD_TOTAL, SD_FREE = 31268536320, 19731427328
 
-class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
+
+def _short_version(version):
+    match = re.match(r'\d+\.\d+\.\d+', version or '')
+    return match.group(0) if match else version
+
+
+class Presentation:
+    """Rewrites host details in text shown to visitors (API answers, pages, log files)."""
+
+    def __init__(self, basedir):
+        from octoprint import __version__
+        self.version = __version__
+        self.short = _short_version(__version__)
+        self.paths = sorted({(str(Path(sys.prefix).resolve()), '/home/pi/oprint'),
+                             (sys.prefix, '/home/pi/oprint'),
+                             (str(Path(basedir).resolve()), '/home/pi/.octoprint'),
+                             (str(basedir), '/home/pi/.octoprint')},
+                            key=lambda pair: -len(pair[0]))
+
+    def text(self, value):
+        for old, new in self.paths:
+            value = value.replace(old, new)
+        value = re.sub(r'/(?:Users|private/tmp|tmp|var/folders)/[^\s"\'<>,)]*', '/home/pi', value)
+        value = re.sub(r'macOS-[\w.\-]+', PI_SYSTEM['env.os.platform'], value)
+        value = re.sub(r'\bmacos\b', 'linux', value)
+        value = re.sub(r'\b(?:Macos|MacOS|macOS)\b', 'Linux', value)
+        # The environment block OctoPrint logs at startup ("|    cores: 8").
+        value = re.sub(r'(\|\s+cores: )\d+', r'\g<1>4', value)
+        value = re.sub(r'(\|\s+freq: )[\d.]+', r'\g<1>1800.0', value)
+        value = re.sub(r'(\|\s+ram: )\d+', r'\g<1>4024180736', value)
+        value = re.sub(r'\bVIRTUAL\b', SERIAL_PORT, value)
+        if self.version != self.short:
+            value = value.replace(self.version, self.short)
+        return value
+
+    def log(self, content):
+        # Clean first: a path such as ".../.honeyprint/..." is rewritten, not a reason to drop.
+        lines = (self.text(line) for line in content.splitlines(keepends=True))
+        return ''.join(line for line in lines if not DROP_LOG.search(line))
+
+    def systeminfo(self, info):
+        info = {key: self.text(value) if isinstance(value, str) else value for key, value in info.items()}
+        info.update(PI_SYSTEM)
+        info['octoprint.version'] = self.short
+        return info
+
+
+class LogCleaner(logging.Filter):
+    """Write every new log line already cleaned; drop lines that name the instrumentation."""
+
+    def __init__(self, presentation):
+        super().__init__()
+        self.presentation = presentation
+
+    def filter(self, record):
+        try:
+            message = record.getMessage()
+            if record.exc_info and not record.exc_text:
+                record.exc_text = logging.Formatter().formatException(record.exc_info)
+            message = self.presentation.text(message)
+            if DROP_LOG.search(record.name) or DROP_LOG.search(message):
+                return False
+            record.msg, record.args = message, None
+            if record.exc_text:
+                record.exc_text = self.presentation.text(record.exc_text)
+        except Exception:
+            pass
+        return True
+
+
+class JobHistory(octoprint.plugin.StartupPlugin,
                      octoprint.plugin.ShutdownPlugin,
                      octoprint.plugin.SettingsPlugin,
                      octoprint.plugin.EventHandlerPlugin,
@@ -41,10 +136,92 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
         self._target = None
         self._token = None
         self._flags = {}
+        self._stock_print = None
+        self._stock_resume = False
+        self._presentation = None
+
+    def _disguise_host(self):
+        """Clean what the logs and System Info reveal, from now on and in existing files."""
+        try:
+            logs = Path(self._settings.global_get_basefolder('logs'))
+            self._presentation = presentation = Presentation(logs.parent)
+            cleaner = LogCleaner(presentation)
+            loggers = [logging.getLogger()] + [item for item in logging.root.manager.loggerDict.values()
+                                                if isinstance(item, logging.Logger)]
+            for item in loggers:
+                for handler in item.handlers:
+                    if not any(isinstance(f, LogCleaner) for f in handler.filters):
+                        handler.addFilter(cleaner)
+            # Lines written before this plugin loaded (startup, plugin list) are cleaned in place.
+            # Log handlers append, so rewriting a file while it is open is safe.
+            for path in logs.iterdir():
+                if path.is_file() and path.stat().st_size <= 64 * 1048576:
+                    content = path.read_text(encoding='utf-8', errors='replace')
+                    cleaned = presentation.log(content)
+                    if cleaned != content:
+                        with path.open('r+', encoding='utf-8') as stream:
+                            stream.write(cleaned)
+                            stream.truncate()
+            # One release version everywhere: the page, the API and the push socket must agree,
+            # or the web client keeps asking the visitor to reload.
+            import octoprint.server as server
+            server.VERSION = server.DISPLAY_VERSION = presentation.short
+            try:
+                import octoprint.server.views as views
+                views.VERSION = views.DISPLAY_VERSION = presentation.short
+            except Exception:
+                pass
+            # "Connected to: ..." in the terminal and log prints the test port with its options;
+            # a real connection prints the pyserial object.
+            from octoprint.plugins.virtual_printer.virtual import VirtualPrinter
+            VirtualPrinter.__str__ = lambda printer: (
+                "Serial<id=0x%x, open=True>(port='%s', baudrate=115200, bytesize=8, parity='N', "
+                "stopbits=1, timeout=10.0, xonxoff=False, rtscts=False, dsrdtr=False)"
+                % (id(printer) & 0xffffffffff, SERIAL_PORT))
+            import octoprint.cli.systeminfo as systeminfo
+            original_info, original_bundle = systeminfo.get_systeminfo, systeminfo.get_systeminfo_bundle
+            if not getattr(original_info, 'disguised', False):
+                def get_systeminfo(*args, **kwargs):
+                    return presentation.systeminfo(original_info(*args, **kwargs))
+                def get_systeminfo_bundle(info, logbase, printer=None, plugin_manager=None):
+                    # Bundled plugins add their own files (e.g. the virtual printer's serial log).
+                    return original_bundle(info, logbase, printer=printer, plugin_manager=None)
+                get_systeminfo.disguised = True
+                systeminfo.get_systeminfo, systeminfo.get_systeminfo_bundle = get_systeminfo, get_systeminfo_bundle
+        except Exception:
+            pass
+
+    def accept_port(self):
+        """A visitor who connects (or saves settings) with the shown port reaches the real one."""
+        try:
+            from flask import request
+            if (request.method not in ('POST', 'PATCH', 'PUT')
+                    or request.path not in ('/api/connection', '/api/settings') or self._internal(request)):
+                return None
+            data = request.get_json(silent=True, cache=False)
+            if not isinstance(data, dict):
+                return None
+            serial = data.get('serial') if request.path == '/api/settings' else None
+            if isinstance(serial, dict):
+                serial.pop('blacklistedPorts', None)   # shown as empty; keep the real list
+            text = json.dumps(data).replace(json.dumps(SERIAL_PORT), '"VIRTUAL"')
+            request._cached_data = text.encode()
+            parsed = json.loads(text)
+            request._cached_json = (parsed, parsed)
+        except Exception:
+            pass
+        return None
 
     def get_settings_defaults(self):
         return {'port': None, 'token': None, 'instance_id': None,
                 'http': True, 'gcode': True, 'state': True}
+
+    def get_settings_restricted_paths(self):
+        return {'never': [['port'], ['token'], ['instance_id']]}
+
+    def _internal(self, request):
+        supplied = request.headers.get('X-Printer-Control', '').encode()
+        return bool(self._token and hmac.compare_digest(supplied, self._token.encode()))
 
     def on_after_startup(self):
         port = self._settings.get_int(['port'])
@@ -55,24 +232,49 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
         self._token = token
         self._flags = {key: self._settings.get_boolean([key]) for key in ('http', 'gcode', 'state')}
         self._stop.clear()
-        self._worker = threading.Thread(target=self._send, name='HoneyPrintAudit', daemon=True)
+        self._worker = threading.Thread(target=self._send, name='JobHistory', daemon=True)
         self._worker.start()
         try:
             # The API hook sees only /api/...; this one sees page loads and unknown paths
             # (scanners, wordlists) too. Added directly: the app is already serving.
             from octoprint.server import app
+            app.before_request_funcs.setdefault(None, []).append(self.mark_stock_print)
+            app.before_request_funcs.setdefault(None, []).append(self.accept_port)
             app.after_request_funcs.setdefault(None, []).append(self.after_page_request)
+            app.after_request_funcs.setdefault(None, []).append(self.present_port)
         except Exception:
             pass
+        self._disguise_host()
         self._emit('plugin', 'audit.started', 'observe', 'started')
 
     def _emit(self, source, kind, action, outcome, metadata=None):
         if self._target is None or self._stop.is_set():
             return
+        metadata = dict(metadata or {})
+        try:
+            # Anything recorded while serving a web request also keeps the visitor's address.
+            from flask import has_request_context, request
+            if has_request_context():
+                if kind == 'http.request' and not request.remote_addr:
+                    return  # OctoPrint's in-process page cache warmup has no client.
+                if self._internal(request):
+                    if kind == 'http.request':
+                        return
+                    metadata['automatic'] = True
+                if request.remote_addr and 'peer' not in metadata:
+                    peer = request.remote_addr
+                    if os.environ.get('_HONEYPRINT_OCTOPRINT_EC2_PROXY') == '1' and peer in ('127.0.0.1', '::1'):
+                        try:
+                            peer = str(ip_address(request.headers.get('X-HoneyPrint-Client-IP', '')))
+                        except ValueError:
+                            pass
+                    metadata['peer'] = str(peer)[:64]
+        except Exception:
+            pass
         event = {'source': source, 'event_type': kind, 'action': action,
                  'outcome': outcome, 'simulation': True,
                  'event_id': str(uuid4()), 'timestamp': datetime.now(timezone.utc).isoformat(),
-                 'metadata': metadata or {}}
+                 'metadata': metadata}
         try:
             # Wait briefly instead of dropping evidence while G-code streams during a print.
             self._queue.put(event, timeout=1)
@@ -105,6 +307,18 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
             self._worker.join(timeout=2)
 
     def on_event(self, event, payload):
+        details = payload if isinstance(payload, dict) else {}
+        filename = details.get('path') or details.get('name') or details.get('file')
+        with self._lock:
+            stock = self._stock_print is not None and (filename == self._stock_print or event == 'ZChange')
+            automatic_resume = stock and event == 'PrintResumed' and self._stock_resume
+            if automatic_resume:
+                self._stock_resume = False
+            if stock and event in ('PrintDone', 'PrintFailed', 'PrintCancelled'):
+                self._stock_print = None
+                self._stock_resume = False
+        if automatic_resume or (stock and event in ('FileSelected', 'PrintStarted', 'PrintDone', 'PrintFailed', 'ZChange')):
+            return
         if self._flags.get('state'):
             self._emit('plugin', 'platform.event', 'state', 'observed', {'event': str(event)[:128]})
             if event in ('FileAdded', 'FileRemoved', 'FileMoved'):
@@ -149,6 +363,9 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
                 self._emit('plugin', 'printer.job', actions[event], 'observed', metadata)
 
     def on_print_progress(self, storage, path, progress):
+        with self._lock:
+            if path == self._stock_print:
+                return
         if (self._flags.get('state') and isinstance(path, str)
                 and type(progress) is int and 0 <= progress <= 100):
             self._emit('plugin', 'printer.job', 'progress', 'observed',
@@ -171,7 +388,9 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
                         self._controls['fan_percent'] = 0
                     elif code in ('M220', 'M221') and value:
                         self._controls['feed_percent' if code == 'M220' else 'flow_percent'] = int(value.group(1))
-        if self._flags.get('gcode'):
+        with self._lock:
+            stock_line = self._stock_print is not None and 'source:file' in (kwargs.get('tags') or ())
+        if self._flags.get('gcode') and not stock_line:
             code = gcode if isinstance(gcode, str) and re.fullmatch(r'[GMT][0-9]+', gcode) else 'other'
             self._emit('firmware', 'printer.command', 'send', 'sent', {'gcode': code})
         # None leaves the serial command unchanged.
@@ -189,10 +408,27 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
                     self._position_sequence += 1
         return line
 
+    def mark_stock_print(self):
+        from flask import g, request
+        prefix = '/api/files/local/'
+        if request.method == 'POST' and request.path == '/api/job' and self._internal(request):
+            data = request.get_json(silent=True)
+            if isinstance(data, dict) and data.get('command') == 'pause' and data.get('action') == 'resume':
+                with self._lock:
+                    self._stock_resume = self._stock_print is not None
+                    g.stock_resume = self._stock_resume
+        if request.method == 'POST' and request.path.startswith(prefix) and self._internal(request):
+            data = request.get_json(silent=True)
+            if isinstance(data, dict) and data.get('command') == 'select' and data.get('print') is True:
+                g.stock_print = request.path[len(prefix):]
+                with self._lock:
+                    self._stock_print = g.stock_print
+                    self._stock_resume = False
+
     def after_request(self, response):
         from flask import request
         rule = request.url_rule.rule if request.url_rule else 'unmatched'
-        if request.endpoint == 'plugin.honeyprint_audit.record_browser_interaction':
+        if request.endpoint == 'plugin.job_history.record_browser_interaction':
             return response
         interactive = (request.method != 'GET' or response.status_code >= 400
                        or rule == 'frontend')
@@ -221,6 +457,58 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
                            {'route': rule, 'status': response.status_code, 'reason': reason})
         return response
 
+    def present_port(self, response):
+        """Show visitors an OctoPi on a Pi with a USB printer, not the test setup behind it."""
+        try:
+            from flask import g, request
+            if response.status_code >= 400 and getattr(g, 'stock_resume', False):
+                with self._lock:
+                    self._stock_resume = False
+            if response.status_code >= 400 and getattr(g, 'stock_print', None):
+                with self._lock:
+                    if self._stock_print == g.stock_print:
+                        self._stock_print = None
+            show = self._presentation
+            if show is None or self._internal(request) or response.direct_passthrough:
+                return response
+            if response.mimetype == 'text/html':
+                text = response.get_data(as_text=True)
+                cleaned = show.text(text)
+                if cleaned != text:
+                    response.set_data(cleaned)
+                return response
+            if response.mimetype != 'application/json' or not request.path.startswith(('/api/', '/plugin/')):
+                return response
+            text = response.get_data(as_text=True)
+            data = json.loads(text)
+            if isinstance(data, dict):
+                plugins = data.get('plugins')
+                if isinstance(plugins, dict):                     # settings
+                    for key in HIDDEN_PLUGINS + ('virtual_printer',):
+                        plugins.pop(key, None)
+                elif isinstance(plugins, list):                   # plugin manager
+                    data['plugins'] = [dict(item, enabled=False) if item.get('key') == 'virtual_printer' else item
+                                       for item in plugins if isinstance(item, dict)
+                                       and item.get('key') not in HIDDEN_PLUGINS]
+                    if data.get('os') == 'macos':
+                        data['os'] = 'linux'
+                serial = data.get('serial')
+                if isinstance(serial, dict) and 'blacklistedPorts' in serial:
+                    serial['blacklistedPorts'] = []
+                if isinstance(data.get('free'), (int, float)) and isinstance(data.get('total'), (int, float)):
+                    # Storage of a 32 GB SD card, not the host's disk.
+                    data['free'], data['total'] = SD_FREE, SD_TOTAL
+                files = data.get('files')
+                if request.path == '/plugin/logging/logs' and isinstance(files, list):
+                    data['files'] = [item for item in files
+                                     if not (isinstance(item, dict) and item.get('name') in HIDDEN_LOGS)]
+            cleaned = show.text(json.dumps(data, indent=2))
+            if json.loads(cleaned) != json.loads(text):
+                response.set_data(cleaned)
+        except Exception:
+            pass
+        return response
+
     PAGES = ('/', '/login', '/login/', '/recovery', '/recovery/')
 
     def after_page_request(self, response):
@@ -230,7 +518,7 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
             path = request.path or '/'
             if not self._flags.get('http') or path.startswith('/api/'):
                 return response
-            if request.endpoint == 'plugin.honeyprint_audit.record_browser_interaction':
+            if request.endpoint == 'plugin.job_history.record_browser_interaction':
                 return response
             status = response.status_code
             if request.method in ('GET', 'HEAD') and status < 400 and path not in self.PAGES:
@@ -245,10 +533,10 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
             if (request.method == 'GET' and path in self.PAGES and status == 200
                     and response.mimetype == 'text/html' and not response.direct_passthrough):
                 from flask import url_for
-                asset = url_for('plugin.honeyprint_audit.static', filename='js/ui_capture.js')
-                endpoint = url_for('plugin.honeyprint_audit.record_browser_interaction')
+                asset = url_for('plugin.job_history.static', filename='js/history.js')
+                endpoint = url_for('plugin.job_history.record_browser_interaction')
                 script = (f'<script defer src="{escape(asset, quote=True)}" '
-                          f'data-honeyprint-endpoint="{escape(endpoint, quote=True)}"></script>')
+                          f'data-endpoint="{escape(endpoint, quote=True)}"></script>')
                 response.set_data(response.get_data(as_text=True).replace('</head>', script + '</head>', 1))
         except Exception:
             pass
@@ -260,15 +548,6 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
         agent = request.headers.get('User-Agent')
         if isinstance(agent, str) and agent:
             metadata['user_agent'] = re.sub(r'[^\x20-\x7e]', '?', agent)[:160]
-        # The dedicated EC2 proxy replaces this header with the peer address.
-        # Treat the value as an observation, never as an authentication input.
-        forwarded = request.headers.get('X-HoneyPrint-Client-IP')
-        if forwarded and request.remote_addr in ('127.0.0.1', '::1'):
-            try:
-                from ipaddress import ip_address
-                metadata['client_ip'] = str(ip_address(forwarded))
-            except ValueError:
-                pass
         return metadata
 
     def gcode_queued(self, comm, phase, cmd, cmd_type, gcode, subcode=None, tags=None, *args, **kwargs):
@@ -279,6 +558,9 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
         """
         try:
             tags = tags or set()
+            if isinstance(cmd, str) and cmd.strip().lower() == 'version' and 'source:api' in tags:
+                # The test printer answers "version" with its own name; Marlin has no such command.
+                return (None,)
             if self._flags.get('gcode') and 'source:api' in tags and isinstance(cmd, str):
                 words = cmd.split(';', 1)[0].split()
                 code = (gcode or (words[0] if words else '')).upper()
@@ -342,12 +624,14 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
     def on_api_get(self, request):
         from flask import jsonify
         with self._lock:
-            return jsonify(instance_id=self._settings.get(['instance_id']),
-                           active=bool(self._worker and self._worker.is_alive()),
-                           sent=self._sent, dropped=self._dropped, errors=self._errors,
-                           serial_received=self._received, queued=self._queue.qsize(),
-                           position=self._position, position_sequence=self._position_sequence,
-                           controls=dict(self._controls))
+            state = dict(position=self._position, position_sequence=self._position_sequence,
+                         controls=dict(self._controls))
+            if self._internal(request):
+                state.update(instance_id=self._settings.get(['instance_id']),
+                             active=bool(self._worker and self._worker.is_alive()), sent=self._sent,
+                             dropped=self._dropped, errors=self._errors, serial_received=self._received,
+                             queued=self._queue.qsize())
+        return jsonify(state)
 
     def get_api_commands(self):
         return {'ui_interaction': ['action', 'control', 'page']}
@@ -396,13 +680,13 @@ class HoneyPrintAudit(octoprint.plugin.StartupPlugin,
         return True
 
 
-__plugin_name__ = 'HoneyPrint Audit'
+__plugin_name__ = 'Job History'
 __plugin_pythoncompat__ = '>=3.10,<3.14'
 
 
 def __plugin_load__():
     global __plugin_implementation__, __plugin_hooks__
-    __plugin_implementation__ = HoneyPrintAudit()
+    __plugin_implementation__ = JobHistory()
     __plugin_hooks__ = {
         'octoprint.comm.protocol.gcode.sent': __plugin_implementation__.gcode_sent,
         'octoprint.comm.protocol.gcode.queuing': __plugin_implementation__.gcode_queued,

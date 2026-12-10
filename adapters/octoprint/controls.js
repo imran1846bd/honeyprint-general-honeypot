@@ -1,12 +1,12 @@
 /* Show the virtual printer's actual control state beside OctoPrint's controls. */
 $(function () {
-    function HoneyPrintControlsViewModel(parameters) {
+    function PrinterControlsViewModel(parameters) {
         var printer = parameters[0];
         var status;
 
         function refresh() {
             if (!status || !printer.isOperational()) return;
-            $.getJSON("/api/plugin/honeyprint_audit").done(function (data) {
+            $.getJSON("/api/plugin/job_history").done(function (data) {
                 var position = data.position;
                 var controls = data.controls || {};
                 var coordinates = position
@@ -22,9 +22,9 @@ $(function () {
         }
 
         this.onAfterBinding = function () {
-            status = $('<div id="honeyprint-control-state" class="alert alert-info" role="status" />');
+            status = $('<div id="printer-control-state" class="alert alert-info" role="status" />');
             $('#control-jog-general').after(status);
-            status.text("Connect the virtual printer to use its controls. Heat the hotend before extruding.");
+            status.text("Connect the printer to use its controls. Heat the hotend before extruding.");
             $('#control-jog-xy, #control-jog-z').on('click', 'button', function () {
                 setTimeout(function () {
                     OctoPrint.control.sendGcode(['M400', 'M114']).always(function () {
@@ -49,7 +49,7 @@ $(function () {
     }
 
     OCTOPRINT_VIEWMODELS.push({
-        construct: HoneyPrintControlsViewModel,
+        construct: PrinterControlsViewModel,
         dependencies: ['controlViewModel'],
         elements: []
     });

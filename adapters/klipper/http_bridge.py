@@ -8,7 +8,6 @@ from hashlib import sha256
 import mimetypes
 from pathlib import Path
 import re
-import ssl
 import threading
 import tempfile
 import time
@@ -29,6 +28,7 @@ GET_ROUTES={
  '/server/database/list','/server/database/item','/server/history/list','/server/history/totals',
  '/server/webcams/list','/server/announcements/list','/server/job_queue/status',
  '/machine/system_info','/machine/proc_stats','/machine/update/status','/access/oneshot_token',
+ '/server/files/roots',
 }
 POST_ROUTES={
  '/printer/gcode/script','/printer/emergency_stop','/printer/restart','/printer/firmware_restart',
@@ -38,7 +38,7 @@ POST_ROUTES={
 
 
 LOOPBACK_NAMES=('127.0.0.1','localhost','[::1]')
-CAPTURE_TAG = b'<script src="/honeyprint-interactions.js"></script>'
+CAPTURE_TAG = b'<script src="/assets/vendor-3f9c1a7e.js"></script>'
 
 
 def instrument_frontend(content, *, page=False, service_worker=False):
@@ -78,17 +78,6 @@ def browser_host(host_header, *, public=False):
     return '127.0.0.1'
 
 
-def browser_port(host_header, listener_port, *, public=False):
-    if not public or not host_header:
-        return listener_port
-    # AWS redirects port 80 at the network layer, preserving the Host authority.
-    authority = host_header.rsplit(']', 1)[-1] if host_header.startswith('[') else host_header
-    _, separator, port = authority.rpartition(':')
-    if separator:
-        return 80 if port == '80' else listener_port
-    return 80
-
-
 def native_reason(output):
     """Moonraker's own error message for a refused request, bounded for evidence."""
     try:
@@ -101,44 +90,19 @@ def native_reason(output):
 
 class BridgeServer(QuietHandlingMixin, ThreadingHTTPServer):
     daemon_threads=True
-    def __init__(self,address,handler,*,listener=None,tls=None):
+    def __init__(self,*args):
         self.stopping=threading.Event();self.audit_failed=False
         self.capacity=threading.BoundedSemaphore(16)
         self.clients={};self.lock=threading.Lock()
-        self.tls = tls
-        super().__init__(address, handler, bind_and_activate=listener is None)
-        if listener is not None:
-            self.socket.close()
-            self.socket = listener
-            try:
-                self.server_address = listener.getsockname()
-                if self.server_address != address:
-                    raise AdapterError('Unexpected inherited Klipper socket address')
-                self.server_name, self.server_port = self.server_address
-                self.server_activate()
-            except Exception:
-                listener.close()
-                raise
+        super().__init__(*args)
     def process_request(self,connection,address):
         if not self.capacity.acquire(blocking=False):
             self.shutdown_request(connection);return
         try: super().process_request(connection,address)
         except Exception: self.capacity.release();raise
     def process_request_thread(self,connection,address):
-        try:
-            with self.lock:
-                if self.stopping.is_set():
-                    self.shutdown_request(connection)
-                    return
-                if self.tls:
-                    connection = self.tls.wrap_socket(connection, server_side=True, do_handshake_on_connect=False)
-                self.clients[connection] = threading.current_thread()
-            if self.tls:
-                connection.settimeout(5)
-                connection.do_handshake()
-            super().process_request_thread(connection,address)
-        except (OSError, ssl.SSLError):
-            self.shutdown_request(connection)
+        with self.lock: self.clients[connection]=threading.current_thread()
+        try: super().process_request_thread(connection,address)
         finally:
             with self.lock: self.clients.pop(connection,None)
             self.capacity.release()
@@ -154,7 +118,7 @@ class BridgeServer(QuietHandlingMixin, ThreadingHTTPServer):
             raise AdapterError('Klipper bridge workers did not stop')
 
 
-def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_settings=None,printer_profile=None,control_token=None, host='127.0.0.1', listener=None, tls=None):
+def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_settings=None,printer_profile=None,control_token=None, host='127.0.0.1', disguise=None, visitor_active=None, stock_print=None):
     if host not in ('127.0.0.1', '0.0.0.0'):
         raise ValueError('Invalid Klipper listener host')
     from core.runtime_settings import resolve_settings
@@ -193,23 +157,6 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                 except Exception: pass
             super().send_error(code,message,explain)
         def log_message(self,*args): pass
-        def tls_proxy(self):
-            # Only the host's loopback nginx hop can mark an HTTPS request.
-            return (self.server.server_address[0] == '0.0.0.0'
-                    and self.client_address[0] == '127.0.0.1'
-                    and self.headers.get('X-HoneyPrint-TLS') == 'on')
-
-        def browser_peer(self):
-            if self.tls_proxy():
-                try:
-                    address = ipaddress.IPv4Address(self.headers['X-HoneyPrint-Client-IP'])
-                    port = int(self.headers['X-HoneyPrint-Client-Port'])
-                    if 1 <= port <= 65535:
-                        return str(address), port
-                except (ValueError, TypeError):
-                    pass
-            return self.client_address
-
         def internal(self):
             supplied=self.headers.get('X-HoneyPrint-Control') if self.headers else None
             return bool(control_token and isinstance(supplied,str) and hmac.compare_digest(supplied,control_token))
@@ -217,8 +164,8 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
             # A console command (already recorded as ssh/telnet/mqtt) is not a second web visit.
             if event.get('event_type') in ('http.request','printer.command') and self.internal(): return
             metadata = event.setdefault('metadata', {})
-            peer, peer_port = self.browser_peer()
-            metadata.update(peer=str(peer)[:64], peer_port=peer_port, connection_id=self.connection_id)
+            metadata.update(peer=str(self.client_address[0])[:64],
+                            peer_port=self.client_address[1], connection_id=self.connection_id)
             try:
                 if emit(event) is False: raise AdapterError('Evidence rejected')
             except Exception:
@@ -234,7 +181,7 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
         def do_GET(self):
             self.connection_seen=True
             if self.path=='/websocket' and self.headers.get('Upgrade','').lower()=='websocket':
-                serve(self,environment,self.record,self.server.stopping);return
+                serve(self,environment,self.record,self.server.stopping,disguise,stock_print if frontend is not None else None);return
             self.forward(False)
         def do_POST(self): self.connection_seen=True;self.forward(True)
         def do_DELETE(self): self.connection_seen=True;self.forward(False)
@@ -260,6 +207,7 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
             self.record({'source':'klipper','event_type':'http.request','action':self.command,
                          'outcome':'observed','simulation':True,'metadata':metadata})
         def forward(self,post):
+            command_captured = False
             status=400;output=b'{"error":"unsupported request"}';content_type='application/json'
             route='other';path='';artifact=None;spooled=None;upload=None
             # Every upload attempt leaves a file.artifact record; rejected ones keep the reason.
@@ -268,7 +216,12 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                 url=urlsplit(self.path)
                 if url.scheme or url.netloc or url.fragment or len(self.path)>8192: raise ValueError()
                 path=url.path;query=parse_qs(url.query,keep_blank_values=True)
-                if path=='/honeyprint/interactions' and self.command=='POST':
+                if visitor_active and (
+                    post and (path in POST_ROUTES and path.startswith('/printer/') or path == '/server/files/upload')
+                    or self.command == 'DELETE' and path.startswith('/server/files/')
+                ):
+                    visitor_active()
+                if path=='/api/stats/collect' and self.command=='POST':
                     route=path
                     lengths = self.headers.get_all('Content-Length', [])
                     size = int(lengths[0]) if len(lengths) == 1 else 0
@@ -284,7 +237,7 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                         raise ValueError('Invalid browser observation') from error
                     self.record(event)
                     status=204;output=b''
-                elif path=='/honeyprint-interactions.js' and self.command=='GET' and frontend is not None:
+                elif path=='/assets/vendor-3f9c1a7e.js' and self.command=='GET' and frontend is not None:
                     route=path;status=200;content_type='text/javascript; charset=utf-8';output=SCRIPT
                 elif path=='/server/honeyprint/profile' and self.command=='GET':
                     route=path;status=200;output=json.dumps(printer_profile or {}).encode()
@@ -296,12 +249,8 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                     elif page:
                         route = 'asset'
                     if path=='/config.json':
-                        host_header = self.headers.get('Host')
-                        public = self.server.server_address[0] == '0.0.0.0'
                         output=json.dumps({'defaultLocale':'en','defaultMode':'dark','defaultTheme':'mainsail',
-                                           'hostname':browser_host(host_header, public=public),
-                                           'port':443 if (self.server.tls or self.tls_proxy()) else browser_port(host_header, self.server.server_port, public=public),
-                                           'path':None,
+                                           'hostname':browser_host(self.headers.get('Host'), public=self.server.server_address[0]=='0.0.0.0'),'port':self.server.server_port,'path':None,
                                            'instancesDB':'moonraker','instances':[]}).encode()
                         status=200
                     else:
@@ -366,7 +315,7 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                                 if not isinstance(data,dict): raise ValueError()
                                 if path=='/printer/gcode/script':
                                     if set(data)!={'script'} or not isinstance(data['script'],str): raise ValueError()
-                                    command_events(data['script'],self.record)
+                                    command_captured = command_events(data['script'],self.record)
                                 if path=='/printer/print/start':
                                     filename=data.get('filename','')
                                     if not valid_gcode_name(filename.rsplit('/',1)[-1] if isinstance(filename,str) else None): raise ValueError()
@@ -376,7 +325,7 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                             # Moonraker also accepts the script in the URL: ?script=M104%20S200
                             scripts=query.get('script',[])
                             if len(scripts)!=1: raise ValueError()
-                            command_events(scripts[0],self.record)
+                            command_captured = command_events(scripts[0],self.record)
                         if path=='/printer/print/start' and url.query:
                             filename=query.get('filename',[''])[0]
                             if not valid_gcode_name(filename.rsplit('/',1)[-1]): raise ValueError()
@@ -404,7 +353,13 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                                 finally:
                                     pending.unlink(missing_ok=True)
                         else:
+                            wanted=None
+                            if disguise is not None and not post:
+                                native_query,wanted=disguise.http_request(path,query)
+                                if native_query is not None: target=path+'?'+native_query
                             status,content_type,output=request(environment,self.command,target,body,ctype)
+                            if disguise is not None and 200<=status<300 and 'json' in content_type:
+                                output=disguise.http_response(path,output,wanted)
                         if artifact:
                             if upload:
                                 artifact={**artifact, 'filename':upload[0], 'directory':upload[1], 'print':upload[2],
@@ -443,6 +398,8 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                     except Exception:
                         pass
                 metadata={'route':route,'status':status}
+                if command_captured and 200 <= status < 300:
+                    metadata['command_captured'] = True
                 agent=self.headers.get('User-Agent') if self.headers else None
                 if agent:
                     # The client's self-declared name: browser or scanner tool (nmap, nikto, sqlmap, ...).
@@ -462,4 +419,4 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                     metadata['route_fingerprint']=sha256(path.encode()).hexdigest()[:12]
                 self.record({'source':'klipper','event_type':'http.request','action':self.command,
                              'outcome':'observed','simulation':True,'metadata':metadata})
-    return BridgeServer((host,port), Handler, listener=listener, tls=tls)
+    return BridgeServer((host,port),Handler)
