@@ -79,7 +79,8 @@ def ready():
     flags = get('/api/printer')['state']['flags']
     # Stock activity can start printing before deployment verification runs.
     connected = any(flags.get(name, False) for name in ('operational', 'printing', 'paused'))
-    return (version.get('server') and connection['port'] == 'VIRTUAL'
+    # Visitor-facing API responses use the audit plugin's serial-port alias.
+    return (version.get('server') and connection['port'] in ('VIRTUAL', '/dev/ttyUSB0')
             and connected and not flags.get('error') and not flags.get('closedOrError'))
 
 deadline = monotonic() + 90
