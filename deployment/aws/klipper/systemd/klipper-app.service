@@ -14,6 +14,10 @@ Group=hp-interactions
 WorkingDirectory=/opt/honeyprint-klipper/current
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=TZ=UTC
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=NUMEXPR_NUM_THREADS=1
 EnvironmentFile=/etc/honeyprint-klipper/engine.env
 ExecStartPre=+/opt/honeyprint-klipper/current/deployment/aws/klipper/verify.sh gate start
 ExecStart=/opt/honeyprint-klipper/current/.venv/bin/python quickstart.py --env-file /etc/honeyprint-klipper/app.env --no-bootstrap --preserve-evidence

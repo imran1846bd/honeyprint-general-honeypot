@@ -211,3 +211,13 @@ sudo bash deployment/aws/klipper/verify.sh
 Update this file when the public IPv4 address changes. Removing the file, applying the firewall and restarting the monitor restores loopback access.
 
 Packet capture stays on the external interface and excludes administrative SSH and dashboard traffic. The capture default is 96 bytes per packet, so packets can have truncated payloads. Daily PCAPs and weekly archives remain under `/data/honeyprint/klipper`. The Network evidence page links finalized files for download.
+
+## MCU timing stability
+
+The simulator now uses pace 0.3 to reserve scheduling headroom on small VMs. The container supervisor waits for the new AVR serial port before starting Klippy, including after firmware resets. Live ML inference and numerical libraries use one compute thread to reduce contention. MCU diagnostics include the AVR console.
+
+This changes the Docker recipe fingerprint, so run the normal update script to rebuild the image and install the updated systemd unit. Copying only the Python files into a running release does not update the simulator image.
+
+If troubleshooting temporarily disabled ML or stock print activity, restore those values in `/etc/honeyprint-klipper/app.env` after the update. The shipped values are `HONEYPRINT_ACTIVITY_ENABLED=true` and `HONEYPRINT_ML_MODEL_ZIP=/opt/honeyprint-klipper/current/models/HoneyPrint_ATTACK_Model_v10.zip`. Restart `klipper-app.service` and run the verifier after changing them. Evidence and UTC week numbering remain on the existing volume.
+
+Validation used a local native AVR/Klipper/Moonraker container with two CPU and 1 GiB limits. Heating, job pause/resume/cancel and MCU reset are checked separately from EC2 deployment verification. Sustained host CPU starvation can still interrupt a software MCU.

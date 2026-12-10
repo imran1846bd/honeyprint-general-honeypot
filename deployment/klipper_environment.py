@@ -164,7 +164,7 @@ with path.open('rb') as stream:
         if not self.created_container:
             return ''
         return docker('exec', self.name, 'sh', '-c',
-                      'tail -n 300 /data/logs/klippy.log; tail -n 40 /data/logs/moonraker.log', timeout=3)
+                      'tail -n 80 /data/logs/avr.console.log; tail -n 300 /data/logs/klippy.log; tail -n 40 /data/logs/moonraker.log', timeout=3)
 
     def stop(self):
         for kind, name, flag in (('container', self.name, 'created_container'),

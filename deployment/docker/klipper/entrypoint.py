@@ -12,7 +12,8 @@ except ModuleNotFoundError:  # The Docker image copies this module to /settings.
     from settings import resolve_klipper_settings
 
 
-PACE='0.7'
+# Reserve scheduling headroom for the host, API and inference on small VMs.
+PACE='0.3'
 # At 250000 baud the emulated 8 MHz AVR has ~320 cycles per received byte; while
 # step interrupts run, its UART overruns, bytes are lost and retransmitted late
 # ("Timer too close"). 125000 divides 8 MHz exactly (UBRR=3) and doubles that margin.
@@ -156,15 +157,24 @@ enable_object_processing: False
             child.wait(timeout=5)
 
     try:
-        # The emulator cannot hold a full 8 MHz in real time (it reaches ~7.6-7.9 MHz and
-        # jitters with VM scheduling). At pace 1.0 its clock speeds up and slows down
-        # unpredictably, Klipper's clock prediction drifts, and step timers land in the
-        # past ("Timer too close"). A pace it can always sustain keeps the clock linear;
-        # Klipper measures the real rate, so motion and heating stay consistent.
+        # Pace the MCU below real time to leave CPU headroom for the host and API.
+        # Klipper measures the resulting clock frequency for its command timing.
         commands=[('/opt/klippy-env/bin/python','/bridge.py','-s','8000000','-b',BAUD,'-r',PACE,'/opt/klipper/out/klipper.elf'),
                   ('/opt/klippy-env/bin/python','/opt/klipper/klippy/klippy.py',str(root/'config/printer.cfg'),'-a','/tmp/klippy.sock','-l',str(root/'logs/klippy.log')),
                   ('/opt/moonraker-env/bin/moonraker','-d',str(root),'-c',str(root/'config/moonraker.conf'),'-l',str(root/'logs/moonraker.log'))]
+        def wait_for_serial():
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not stopping.is_set():
+                if children[0].poll() is not None:
+                    raise RuntimeError('AVR simulator exited before its serial port was ready')
+                if Path('/tmp/pseudoserial').exists():
+                    return
+                time.sleep(0.05)
+            raise RuntimeError('AVR serial port did not become ready')
+
         for name,command in zip(('avr','host','api'),commands):
+            if name == 'host':
+                wait_for_serial()
             log=(root/'logs'/f'{name}.console.log').open('ab');logs.append(log)
             children.append(subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT))
         while not stopping.wait(.2):
@@ -174,6 +184,7 @@ enable_object_processing: False
                 terminate(children[0])
                 Path('/tmp/pseudoserial').unlink(missing_ok=True)
                 children[0]=subprocess.Popen(commands[0],stdout=logs[0],stderr=subprocess.STDOUT)
+                wait_for_serial()
                 children[1]=subprocess.Popen(commands[1],stdout=logs[1],stderr=subprocess.STDOUT)
                 continue
             if any(child.poll() is not None for child in children):

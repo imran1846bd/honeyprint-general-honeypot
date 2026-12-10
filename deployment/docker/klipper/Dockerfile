@@ -15,6 +15,7 @@ ARG HONEYPRINT_RECIPE_SHA256
 LABEL org.honeyprint.klipper.revision=${KLIPPER_REV} org.honeyprint.moonraker.revision=${MOONRAKER_REV} org.honeyprint.simulavr.revision=${SIMULAVR_REV} org.honeyprint.klipper.config.schema=4
 LABEL org.honeyprint.klipper.recipe.sha256=${HONEYPRINT_RECIPE_SHA256}
 ENV PYTHONDONTWRITEBYTECODE=1
+ENV OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 ENV PYTHONPATH=/opt/simulavr/build/pysimulavr
 COPY --chown=10001:10001 avr_bridge.py /bridge.py
 COPY --chown=10001:10001 settings.py /settings.py

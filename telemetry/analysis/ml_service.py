@@ -190,7 +190,14 @@ def process(evidence, db, model, metadata, model_id, state, cursor, limit=100, *
             scored.append((row, values))
     if scored:
         frame = pd.DataFrame([values for _, values in scored], columns=metadata['features'])
-        probabilities = np.asarray(model.predict_proba(frame))
+        from threadpoolctl import threadpool_limits
+        # Live inference shares the host with the latency-sensitive MCU emulator.
+        with threadpool_limits(limits=1):
+            if type(model).__module__.startswith('catboost'):
+                scores = model.predict_proba(frame, thread_count=1)
+            else:
+                scores = model.predict_proba(frame)
+        probabilities = np.asarray(scores)
         classes = np.asarray(model.classes_)
         for (row, values), scores in zip(scored, probabilities):
             event = row['event']
