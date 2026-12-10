@@ -1,6 +1,6 @@
 schema_version: 1
-id: virtual_lab
-name: HoneyPrint Virtual Lab
+id: ender3v2
+name: Creality Ender-3 V2
 volume:
   width: 220
   depth: 220

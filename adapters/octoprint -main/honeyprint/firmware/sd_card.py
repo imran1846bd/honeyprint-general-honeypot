@@ -41,7 +41,16 @@ class SDCardSimulation:
         self._selected_file: str | None = None
         self._storage_dir = Path(storage_dir) if storage_dir else None
         self._upload_history: list[dict] = []
-        self._init_default_files()
+        stock = json.loads(os.environ.get("HONEYPRINT_STOCK_FILES", "[]"))
+        if stock:
+            for index, name in enumerate(stock):
+                contents = (Path("/app/stock") / name).read_bytes()
+                self._files[name.upper()] = SDFile(name, len(contents), contents.decode("utf-8", errors="replace"),
+                                                   time.time() - (len(stock) - index) * 3 * 86400,
+                                                   raw_content=contents)
+        else:
+            self._init_default_files()
+        self.stock = dict(self._files)
         self._load_persistent_files()
 
     def _init_default_files(self) -> None:

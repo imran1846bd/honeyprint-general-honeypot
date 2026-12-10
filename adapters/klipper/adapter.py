@@ -3,6 +3,7 @@
 The MCU and Moonraker remain on an internal Docker network. The loopback bridge
 serves Mainsail, native JSON API and G-code files, and forwards live WebSocket RPC.
 """
+import hashlib
 import json
 import math
 import os
@@ -15,21 +16,26 @@ from pathlib import Path
 from telemetry.artifact_storage import ArtifactStorage
 from core.storage_paths import artifact_root
 from deployment.mainsail import installed
+from core.print_activity import ACTIVE, JobScheduler
+from core.stock_gcode import stock_files
+from adapters.klipper.disguise import Disguise
 from adapters.klipper.http_bridge import create_bridge
 from adapters.base_adapter import AdapterError, PlatformAdapter
 from core.profile_loader import load_profile
 from deployment.klipper_environment import KlipperEnvironment, PINS
 from plugins.manufacturing.pipeline import STAGES, validate_stages
 from adapters.klipper.native_transport import request as native_request
-from core.gcode_files import safe_label
+from core.gcode_files import safe_label, valid_directory, valid_gcode_name
 
 # A real Klipper printer that hits an MCU shutdown (e.g. "Timer too close" on dense
 # G-code) stays online; the operator runs FIRMWARE_RESTART. HoneyPrint does the same
 # instead of stopping the honeypot, unless it keeps happening.
 RECOVERY_GRACE_SECONDS = 90
 OBSERVATION_GRACE_SECONDS = 15
-RESTART_WINDOW_SECONDS = 600
-RESTART_LIMIT = 30  # keep the honeypot online through repeated print-time shutdowns
+RESTART_RETRY_SECONDS = 10
+RECOVERY_ATTEMPTS = 4
+MAX_RESUME_CRASHES = 2  # a print that keeps crashing the board is abandoned, not resumed forever
+SCHEDULER_PAUSE_SECONDS = 45
 
 
 def revision_matches(version, revision):
@@ -46,6 +52,12 @@ def deliberate_stop(reason):
     """
     text = str(reason).lower()
     return 'm112' in text or 'emergency' in text or 'webhooks request' in text
+
+
+def resume_allowed(reason):
+    return not deliberate_stop(reason) and any(message in reason.lower() for message in (
+        'timer too close', 'move queue overflow', 'scheduled digital out event will exceed max_duration',
+    ))
 
 
 class KlipperAdapter(PlatformAdapter):
@@ -67,12 +79,17 @@ class KlipperAdapter(PlatformAdapter):
         self.server_thread = None
         self.sink = None
         self.recovering_since = None
-        self.restarts = []
+        self.recovery_attempts = 0
+        self.next_recovery_at = 0.
         self.resume = None
         self.last_resume = None
         self.last_resume_at = 0.
         self.last_native_state = None
         self.observation_interrupted_at = None
+        self.activity = None
+        self.resume_crashes = 0
+        self.stock_checksums = {}
+        self.stock_starting = None
 
     def capabilities(self):
         return {'deployment': ['managed'], 'simulators': ['avr_sim'],
@@ -102,6 +119,10 @@ class KlipperAdapter(PlatformAdapter):
         self.was_ready = False
         self.last_native_state = None
         self.observation_interrupted_at = None
+        self.recovering_since = self.resume = self.last_resume = None
+        self.recovery_attempts = self.resume_crashes = 0
+        self.next_recovery_at = 0.
+        self.stock_checksums.clear()
 
     def launch_or_attach(self, plan):
         if self.environment is None:
@@ -117,8 +138,10 @@ class KlipperAdapter(PlatformAdapter):
             descriptor = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(descriptor, 'w') as handle:
                 handle.write(control_token)
-            self.server = create_bridge(self.environment, plan["config"]["services"]["web_port"], lambda event: self.sink(event) if self.sink else None, artifacts=self.artifacts, frontend=self.frontend, common_settings=self.settings, printer_profile=self.profile, control_token=control_token,
-                                        host=os.environ.get('HONEYPRINT_KLIPPER_WEB_HOST', '127.0.0.1'))
+            self.server = create_bridge(self.environment, plan["config"]["services"]["web_port"], self._bridge_event, artifacts=self.artifacts, frontend=self.frontend, common_settings=self.settings, printer_profile=self.profile, control_token=control_token,
+                                        host=os.environ.get('HONEYPRINT_KLIPPER_WEB_HOST', '127.0.0.1'),
+                                        disguise=Disguise(token_file.parent, PINS['klipper']),
+                                        visitor_active=self._visitor_active, stock_print=self._owns_stock_print)
         except Exception:
             self.environment.stop()
             raise AdapterError("Klipper API bridge could not bind") from None
@@ -149,18 +172,31 @@ class KlipperAdapter(PlatformAdapter):
                 # Restore named uploads after the ephemeral container restarts.
                 # Bundled examples are available on a fresh installation too.
                 from adapters.klipper.native_transport import upload_file
-                root = Path(__file__).resolve().parents[2]
-                defaults = [root / 'examples' / 'klipper_print_demo.gcode', *sorted((root / 'gcode').glob('*.gcode'))]
+                defaults = stock_files()
                 retained_root = self.artifacts.root / 'uploaded'
-                retained = sorted(retained_root.rglob('*.gcode')) if retained_root.exists() else []
+                retained = sorted(path for path in retained_root.rglob('*')
+                                  if path.is_file() and not path.is_symlink() and valid_gcode_name(path.name))
                 names = {str(path.relative_to(retained_root)) for path in retained}
-                sources = [(path, '') for path in defaults if path.is_file() and path.name not in names]
-                sources += [(path, '' if path.parent == retained_root else str(path.relative_to(retained_root).parent)) for path in retained]
-                for source, directory in sources:
-                    status, _, _ = upload_file(self.environment, source.name, source, directory=directory)
+                for source in defaults:
+                    if source.name in names:
+                        continue
+                    status, _, _ = upload_file(self.environment, source.name, source)
                     if status != 201:
-                        self.stop(self.environment)
-                        raise AdapterError('Klipper G-code could not be restored')
+                        raise AdapterError('Bundled G-code could not be installed')
+                    self.stock_checksums[source.name] = hashlib.sha256(source.read_bytes()).hexdigest()
+                for source in retained:
+                    directory = source.parent.relative_to(retained_root).as_posix()
+                    directory = '' if directory == '.' else directory
+                    if not valid_directory(directory):
+                        continue
+                    try:
+                        status, _, _ = upload_file(self.environment, source.name, source, directory=directory)
+                        if status == 201:
+                            continue
+                    except (AdapterError, OSError):
+                        pass
+                    print(f'Retained Klipper G-code could not be restored: {safe_label(source.name)}',
+                          file=sys.stderr, flush=True)
                 return self.environment
             time.sleep(0.5)
         self.stop(self.environment)
@@ -203,10 +239,7 @@ class KlipperAdapter(PlatformAdapter):
             if self.was_ready and state in ('shutdown', 'error') and server['klippy_connected']:
                 return self._recover(instance, state)
             if state != 'ready' or not server['klippy_connected']:
-                if (self.recovering_since is not None
-                        and time.monotonic() - self.recovering_since < RECOVERY_GRACE_SECONDS):
-                    return {'ready': True, 'recovering': True, 'klippy_state': state}
-                return self._observation_issue('Moonraker lost its ready Klipper connection')
+                return self._observation_issue('Moonraker lost its ready Klipper connection', state)
             if server['failed_components'] or server['warnings']:
                 return self._unhealthy('Moonraker reported a component failure or warning')
             sample = self.last_native_state
@@ -221,21 +254,18 @@ class KlipperAdapter(PlatformAdapter):
                     and mcu['last_stats'].get('bytes_read', 0) > 0
                     and math.isfinite(temperature) and 0 < temperature < 350):
                 # Right after a board reset the counters and thermistor readings are still settling.
-                if (self.recovering_since is not None
-                        and time.monotonic() - self.recovering_since < RECOVERY_GRACE_SECONDS):
-                    return {'ready': True, 'recovering': True, 'klippy_state': state}
-                return self._unhealthy('simulated MCU telemetry failed validation')
+                return self._observation_issue('simulated MCU telemetry failed validation')
             if self.recovering_since is not None:
                 # Recovered only once Klipper is ready and its MCU readings are valid again.
                 self.recovering_since = None
+                self.recovery_attempts = 0
+                if not self.resume:
+                    self.resume_crashes = 0
                 self._record_state('recovered', {'klippy_state': 'ready'})
                 if self.resume:
                     self._resume_print(instance, self.resume)
                     self.resume = None
         except (AdapterError, KeyError, ValueError, TypeError):
-            if (self.recovering_since is not None
-                    and time.monotonic() - self.recovering_since < RECOVERY_GRACE_SECONDS):
-                return {'ready': True, 'recovering': True}
             return self._observation_issue('native MCU observation unavailable')
         if self.observation_interrupted_at is not None:
             self.observation_interrupted_at = None
@@ -244,15 +274,35 @@ class KlipperAdapter(PlatformAdapter):
         return {'ready': True, 'mcu': 'atmega644p', 'mcu_version': mcu['mcu_version'],
                 'temperature': temperature, 'simulation': True, 'virtual_homing': True}
 
-    def _observation_issue(self, reason):
+    def _bridge_event(self, event):
+        """Evidence from the web bridge; a visitor's command also holds the job scheduler back."""
+        method = event.get('metadata', {}).get('method', '')
+        if (event.get('outcome') != 'rejected' and isinstance(method, str)
+                and method.startswith(('printer.print.', 'printer.gcode.script', 'printer.restart',
+                                       'printer.firmware_restart', 'printer.emergency_stop',
+                                       'server.files.delete', 'server.files.move', 'server.files.copy'))):
+            self._visitor_active()
+        return self.sink(event) if self.sink else None
+
+    def _owns_stock_print(self, filename):
+        return bool(filename and (filename == self.stock_starting
+                                  or (self.activity and self.activity.owns(filename))))
+
+    def _visitor_active(self):
+        if self.activity is not None:
+            self.activity.visitor_active()
+
+    def _observation_issue(self, reason, state='unavailable'):
         now = time.monotonic()
         if not self.was_ready:
             return self._unhealthy(reason)
+        if self.recovering_since is not None:
+            return self._recover(self.environment, state)
         if self.observation_interrupted_at is None:
             self.observation_interrupted_at = now
             self._record_state('observation_interrupted', {'reason': reason})
         if now - self.observation_interrupted_at >= OBSERVATION_GRACE_SECONDS:
-            return self._unhealthy(reason)
+            return self._recover(self.environment, state)
         return {'ready': True, 'degraded': True, 'reason': reason}
 
     def _record_state(self, action, metadata):
@@ -266,41 +316,47 @@ class KlipperAdapter(PlatformAdapter):
     def _recover(self, instance, state):
         """Record an MCU shutdown and restart the firmware, as a printer operator would."""
         now = time.monotonic()
-        if self.recovering_since is not None and now - self.recovering_since < RECOVERY_GRACE_SECONDS:
-            return {'ready': True, 'recovering': True, 'klippy_state': state}
-        self.restarts = [t for t in self.restarts if now - t < RESTART_WINDOW_SECONDS]
-        if len(self.restarts) >= RESTART_LIMIT:
-            return self._unhealthy('Klipper shut down repeatedly; automatic firmware restarts exhausted')
-        reason = ''
+        if self.recovering_since is not None:
+            if now < self.next_recovery_at:
+                return {'ready': True, 'recovering': True, 'klippy_state': state}
+            if self.recovery_attempts >= RECOVERY_ATTEMPTS or now - self.recovering_since >= RECOVERY_GRACE_SECONDS:
+                return self._unhealthy('Klipper could not recover the simulated MCU')
+        else:
+            self.recovering_since = now
+            reason = ''
+            try:
+                _, _, body = native_request(instance, 'GET', '/printer/info', timeout=4)
+                reason = json.loads(body)['result'].get('state_message', '')
+            except (AdapterError, ValueError, KeyError, TypeError):
+                pass
+            reason = ' '.join(str(reason).split())
+            self._record_state('shutdown', {'klippy_state': state, 'reason': safe_label(reason, 240)})
+            self.last_native_state = None
+            self.resume = self._print_to_resume(instance, reason)
+            if self.resume and self.activity and self.activity.owns(self.resume['filename']):
+                self.resume = None
+            if deliberate_stop(reason):
+                self.last_resume = None
+            elif (self.resume is None and self.last_resume and resume_allowed(reason) and now - self.last_resume_at < 180
+                  and self._job_state(instance) in ('standby', 'printing', 'paused', 'error')):
+                self.resume_crashes += 1
+                self.resume = self.last_resume if self.resume_crashes < MAX_RESUME_CRASHES else None
+                if self.resume is None:
+                    self.last_resume = None
+            self.shutdown_reason = safe_label(reason, 240)
+            if self.activity is not None:
+                self.activity.hold(SCHEDULER_PAUSE_SECONDS)
+        self.recovery_attempts += 1
         try:
-            _, _, body = native_request(instance, 'GET', '/printer/info')
-            reason = json.loads(body)['result'].get('state_message', '')
-        except Exception:
-            pass
-        reason = ' '.join(str(reason).split())
-        self._record_state('shutdown', {'klippy_state': state, 'reason': safe_label(reason, 240)})
-        self.last_native_state = None
-        self.resume = self._print_to_resume(instance, str(reason))
-        if (self.resume is None and self.last_resume and now - self.last_resume_at < 180
-                and not deliberate_stop(str(reason)) and self._job_state(instance) in ('standby', 'printing', 'paused', 'error')):
-            # The board crashed again while the previous resume was reheating or homing:
-            # keep the same resume point instead of dropping the print.
-            self.resume = self.last_resume
-        try:
-            # FIRMWARE_RESTART cannot reset the emulated board, so reset it directly,
-            # then restart the Klipper host so it reconnects to the fresh MCU.
             instance.reset_mcu()
-            time.sleep(2)
-            status, _, _ = native_request(instance, 'POST', '/printer/restart', b'{}')
-            if not 200 <= status < 300:
-                raise AdapterError(f'restart returned HTTP {status}')
-        except Exception:
-            return self._unhealthy('Klipper shut down and the automatic firmware restart failed')
-        self.restarts.append(now)
-        self.recovering_since = now
-        self._record_state('firmware_restart', {'reason': 'automatic recovery',
-                                                'shutdown_reason': safe_label(reason, 240),
-                                                'restarts_in_window': len(self.restarts)})
+        except AdapterError as error:
+            self._record_state('firmware_restart_failed', {'reason': str(error),
+                                                           'attempt': self.recovery_attempts})
+        else:
+            self._record_state('firmware_restart', {'reason': 'automatic recovery',
+                                                    'shutdown_reason': self.shutdown_reason,
+                                                    'attempt': self.recovery_attempts})
+        self.next_recovery_at = time.monotonic() + RESTART_RETRY_SECONDS
         return {'ready': True, 'recovering': True, 'klippy_state': state}
 
     def _print_to_resume(self, instance, reason):
@@ -309,29 +365,38 @@ class KlipperAdapter(PlatformAdapter):
         Only crashes of the emulated MCU are resumed ("Timer too close", "Move queue
         overflow", ...). An M112 emergency stop is a real action and is never resumed.
         """
-        if deliberate_stop(reason):
+        if not resume_allowed(reason):
             return None
         try:
             _, _, body = native_request(instance, 'GET',
-                '/printer/objects/query?print_stats&virtual_sdcard&gcode_move&extruder&heater_bed')
+                '/printer/objects/query?print_stats&virtual_sdcard&gcode_move&extruder&heater_bed', timeout=4)
             status = json.loads(body)['result']['status']
             job, card, move = status['print_stats'], status['virtual_sdcard'], status['gcode_move']
             progress, position = card.get('progress') or 0, card.get('file_position') or 0
             # A crash right at the start (position 0) restarts the file from the beginning.
             # Klipper reports an interrupted print as "paused" at the moment of the MCU shutdown.
-            if job.get('state') not in ('printing', 'paused', 'error') or not job.get('filename') or progress >= 1 or position < 0:
+            if (job.get('state') not in (*ACTIVE, 'error') or not job.get('filename')
+                    or progress >= 1 or not 0 <= position < card.get('file_size', 0)):
+                return None
+            folder, _, name = job['filename'].rpartition('/')
+            if (not valid_directory(folder) or not valid_gcode_name(name)
+                    or any(character in job['filename'] for character in ';#*')):
                 return None
             x, y, z, e = move['gcode_position']
+            bounds = self.profile['volume']
+            if not (0 <= x <= bounds['width'] and 0 <= y <= bounds['depth'] and 0 <= z <= bounds['height']):
+                return None
             return {'filename': job['filename'], 'file_position': int(position), 'x': x, 'y': y, 'z': z, 'e': e,
                     'absolute': bool(move.get('absolute_coordinates', True)),
                     'absolute_extrude': bool(move.get('absolute_extrude', True)),
-                    'hotend': status['extruder'].get('target') or 0, 'bed': status['heater_bed'].get('target') or 0}
+                    'hotend': status['extruder'].get('target') or 0,
+                    'bed': status.get('heater_bed', {}).get('target') or 0}
         except Exception:
             return None
 
     def _job_state(self, instance):
         try:
-            _, _, body = native_request(instance, 'GET', '/printer/objects/query?print_stats')
+            _, _, body = native_request(instance, 'GET', '/printer/objects/query?print_stats', timeout=4)
             return json.loads(body)['result']['status']['print_stats'].get('state')
         except Exception:
             return None
@@ -342,7 +407,7 @@ class KlipperAdapter(PlatformAdapter):
         lines = []
         if saved['bed']: lines += [f"M140 S{saved['bed']:.0f}", f"M190 S{saved['bed']:.0f}"]
         if saved['hotend']: lines += [f"M104 S{saved['hotend']:.0f}", f"M109 S{saved['hotend']:.0f}"]
-        lines += ['G28', 'G90', f"G1 Z{saved['z'] + 2:.3f} F600", f"G1 X{saved['x']:.3f} Y{saved['y']:.3f} F3000",
+        lines += ['G28', 'G90', f"G1 Z{min(saved['z'] + 2, self.profile['volume']['height']):.3f} F600", f"G1 X{saved['x']:.3f} Y{saved['y']:.3f} F3000",
                   f"G1 Z{saved['z']:.3f} F600", f"G92 E{saved['e'] if saved['absolute_extrude'] else 0:.5f}",
                   'G90' if saved['absolute'] else 'G91', 'M82' if saved['absolute_extrude'] else 'M83',
                   f"M23 {saved['filename']}", f"M26 S{saved['file_position']}", 'M24']
@@ -367,9 +432,11 @@ class KlipperAdapter(PlatformAdapter):
         self.sink = sink
         self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.server_thread.start()
+
         def poll():
             previous = None
             previous_job = None
+            last_job_sample = float('-inf')
             failing_since = None
             while not self.stopped.is_set():
                 try:
@@ -379,14 +446,6 @@ class KlipperAdapter(PlatformAdapter):
                                 'temperature': state['extruder']['temperature'],
                                 'target': state['extruder']['target'],
                                 'mcu_bytes_read': state['mcu']['last_stats'].get('bytes_read', 0)}
-                    if metadata != previous:
-                        accepted = sink({'source': 'klipper', 'event_type': 'printer.state',
-                                         'action': 'poll', 'outcome': 'observed',
-                                         'simulation': True, 'metadata': metadata})
-                        if accepted is False:
-                            self.observer_error = 'printer state events could not be queued'
-                            return
-                        previous = metadata
                     job = state['print_stats']
                     name = job.get('filename')
                     progress = state.get('virtual_sdcard', {}).get('progress')
@@ -401,8 +460,25 @@ class KlipperAdapter(PlatformAdapter):
                     if job_state == 'error' and job.get('message'):
                         # Klipper's own reason, e.g. "Move exceeds maximum extrusion".
                         job_metadata['reason'] = safe_label(str(job['message']), 200)
-                    active = job_state in ('printing', 'paused')
-                    if job_metadata != previous_job and (active or previous_job and previous_job['state'] in ('printing', 'paused')):
+                    active = job_state in ACTIVE
+                    scheduled = active and self._owns_stock_print(job_metadata['filename'])
+                    was_active = previous_job is not None and previous_job['state'] in ACTIVE
+                    same_job = previous_job is not None and job_metadata['filename'] == previous_job['filename']
+                    automatic = scheduled or (was_active and same_job and previous_job.get('automatic'))
+                    if automatic:
+                        job_metadata['automatic'] = True
+                    if not automatic and metadata != previous:
+                        accepted = sink({'source': 'klipper', 'event_type': 'printer.state',
+                                         'action': 'poll', 'outcome': 'observed',
+                                         'simulation': True, 'metadata': metadata})
+                        if accepted is False:
+                            self.observer_error = 'printer state events could not be queued'
+                            return
+                    previous = metadata
+                    now = time.monotonic()
+                    transition = previous_job is None or job_state != previous_job['state'] or not same_job
+                    capture_job = not automatic or job_state == 'cancelled' or (job_state == 'paused' and transition)
+                    if capture_job and (active or was_active) and (transition or active and now - last_job_sample >= 5):
                         accepted = sink({'source': 'klipper', 'event_type': 'printer.job',
                                          'action': 'progress' if active else job_state,
                                          'outcome': 'observed', 'simulation': True,
@@ -410,6 +486,7 @@ class KlipperAdapter(PlatformAdapter):
                         if accepted is False:
                             self.observer_error = 'print job events could not be queued'
                             return
+                        last_job_sample = now
                     previous_job = job_metadata
                     failing_since = None
                 except Exception:
@@ -421,11 +498,56 @@ class KlipperAdapter(PlatformAdapter):
                 self.stopped.wait(1)
         self.observer = threading.Thread(target=poll, daemon=True, name='klipper-observer')
         self.observer.start()
+        volume = self.profile['volume']
+        if (self.settings['activity_enabled'] and self.profile['heated_bed']
+                and min(volume['width'], volume['depth']) >= 210 and volume['height'] >= 12):
+            def activity_state():
+                if not self.was_ready or self.recovering_since is not None or self.resume is not None:
+                    return False, False, None
+                status, _, body = native_request(instance, 'GET',
+                    '/printer/objects/query?print_stats&webhooks', timeout=3)
+                if status != 200:
+                    return False, False, None
+                result = json.loads(body)['result']['status']
+                job = result['print_stats']
+                return (result['webhooks']['state'] == 'ready', job['state'] in ACTIVE, job['filename'],
+                        job['state'] == 'paused')
+
+            def start_stock(filename):
+                checksum = self.stock_checksums.get(filename)
+                if not checksum or not instance.stock_matches(filename, checksum):
+                    return False
+                self.stock_starting = filename
+                accepted = False
+                try:
+                    status, _, _ = native_request(instance, 'POST', '/printer/print/start',
+                        json.dumps({'filename': filename}).encode(), timeout=4)
+                    accepted = 200 <= status < 300
+                    return accepted
+                finally:
+                    if not accepted:
+                        self.stock_starting = None
+
+            def stock_started(_filename):
+                self.stock_starting = None
+
+            def resume_stock(filename):
+                status, _, _ = native_request(instance, 'POST', '/printer/print/resume', b'', timeout=4)
+                return 200 <= status < 300
+
+            self.activity = JobScheduler(self.stopped, activity_state, start_stock, stock_started, name='klipper',
+                                         resume_print=resume_stock, rest_after_job=False)
+            self.activity.start()
 
     def stop(self, instance, *, owned_only=True):
         if not owned_only or instance is not self.environment:
             raise AdapterError('Klipper cleanup requires its owned handle')
         self.stopped.set()
+        if self.activity is not None:
+            self.activity.join()
+            if self.activity.thread.is_alive():
+                raise AdapterError('Klipper print scheduler did not stop')
+            self.activity = None
         if self.server is not None:
             if self.server_thread is not None:
                 self.server.shutdown()

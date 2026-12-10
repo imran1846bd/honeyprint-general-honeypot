@@ -18,7 +18,7 @@ from services.command_features import command_features
 
 
 IAC = 255
-PROMPT = b'printer@honeyprint:~$ '
+PROMPT = b'pi@mainsailos:~$ '
 MAX_COMMAND = 4096
 
 
@@ -30,7 +30,7 @@ def command_metadata(command):
 
 
 def response(command, control=None):
-    """Return a bounded virtual-printer reply without host commands."""
+    """Return a bounded printer-console reply without host commands."""
     verb = command.strip().split(' ', 1)[0].lower()
     if verb in ('exit', 'logout'):
         return b'logout\r\n', True
@@ -48,14 +48,14 @@ def response(command, control=None):
     if verb in ('status', 'm105'):
         return b'Printer: idle\r\nT:25.0 /0.0 B:25.0 /0.0\r\n', False
     if verb == 'm115':
-        return b'FIRMWARE_NAME:HoneyPrint Virtual Printer\r\n', False
+        return b'FIRMWARE_NAME:Klipper v0.12.0 PROTOCOL_VERSION:1.0\r\n', False
     if verb == 'ls':
         return b'jobs  logs  printer.cfg\r\n', False
     if verb == 'pwd':
-        return b'/home/printer\r\n', False
+        return b'/home/pi\r\n', False
     if verb == 'whoami':
-        return b'printer\r\n', False
-    return b'Command unavailable in virtual printer console\r\n', False
+        return b'pi\r\n', False
+    return b'Unknown command\r\n', False
 
 
 def read_line(client, limit, echo, line_state):
@@ -156,9 +156,9 @@ def serve(host, port, username, password, database, instance_id, platform, ready
                     active.add(client)
                 # WILL ECHO / WILL SUPPRESS-GO-AHEAD; password itself is never echoed.
                 client.sendall(bytes((IAC, 251, 1, IAC, 251, 3)))
-                client.sendall(b'HoneyPrint virtual printer console\r\n')
+                client.sendall(b'\r\nDebian GNU/Linux 12\r\n')
                 for _ in range(3):
-                    client.sendall(b'login: ')
+                    client.sendall(b'mainsailos login: ')
                     candidate, over_user = read_line(client, 64, True, line_state)
                     if candidate is None:
                         return

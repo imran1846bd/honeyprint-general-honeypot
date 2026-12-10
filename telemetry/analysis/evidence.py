@@ -1,11 +1,20 @@
 """Read committed SQLite evidence without creating or modifying its database."""
 
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 from threading import RLock
 
 from telemetry.normalizer import validate_event
+
+
+JOB_STATUS = {
+    'start': 'Printing', 'progress': 'Printing', 'resume': 'Printing', 'resumed': 'Printing',
+    'pause': 'Paused', 'paused': 'Paused', 'complete': 'Completed', 'completed': 'Completed',
+    'cancel': 'Cancelled', 'cancelled': 'Cancelled', 'failed': 'Failed', 'error': 'Failed',
+    'standby': 'Idle',
+}
 
 
 class EvidenceReader:
@@ -61,7 +70,7 @@ class EvidenceReader:
             args += list(tools)
             query += ''' AND (
                 json_extract(payload, '$.event_type') IN (
-                    'ui.interaction','auth.login','auth.logout','printer.command','network.connection',
+                    'ui.interaction','api.interaction','auth.login','auth.logout','printer.command','network.connection',
                     'manufacturing.stage',
                     'ssh.auth','ssh.command','ssh.upload',
                     'telnet.auth','telnet.command','telnet.upload',
@@ -69,8 +78,9 @@ class EvidenceReader:
                     'file.artifact','printer.job')
                 OR (json_extract(payload, '$.event_type') = 'http.request' AND (
                     (''' + scanner + ''')
+                    OR json_extract(payload, '$.metadata.route') = 'frontend'
                     OR (json_extract(payload, '$.action') IN ('POST','PUT','PATCH','DELETE')
-                     AND json_extract(payload, '$.metadata.route') != '/honeyprint/interactions')
+                     AND json_extract(payload, '$.metadata.route') != '/api/stats/collect')
                     OR (json_extract(payload, '$.metadata.status') >= 400
                         AND COALESCE(json_extract(payload, '$.metadata.route'),'')
                             NOT IN ('frontend','asset'))
@@ -78,7 +88,7 @@ class EvidenceReader:
                     -- other successful read (page load, download, a script's GET) is shown.
                     OR (json_extract(payload, '$.platform') = 'custom_lab'
                         AND COALESCE(json_extract(payload, '$.metadata.route'),'') NOT IN (
-                            '/honeyprint/interactions','/honeyprint-interactions.js','/favicon.ico'))))
+                            '/api/stats/collect','/assets/vendor-3f9c1a7e.js','/favicon.ico'))))
                 OR (json_extract(payload, '$.event_type') = 'printer.state' AND
                     json_extract(payload, '$.action') IN ('shutdown','firmware_restart','recovered',
                                                          'observation_interrupted','observation_restored'))
@@ -123,6 +133,62 @@ class EvidenceReader:
         return [{'instance_id': instance, 'filename': filename, 'source': source,
                  'lines': count, 'last_sequence': last, 'last_timestamp': timestamp}
                 for instance, filename, source, count, last, timestamp in rows]
+
+    def latest_print_jobs(self, *, instance_id=None):
+        """Read the most recent print or lifecycle observation for each managed printer."""
+        actions = ','.join('?' for _ in JOB_STATUS)
+        query = f"""
+            SELECT (
+                SELECT payload FROM events
+                WHERE instance_id = printers.instance_id
+                AND json_extract(payload, '$.platform') IN ('klipper', 'octoprint', 'octoprint-main')
+                AND (
+                    (json_extract(payload, '$.event_type') = 'printer.job'
+                     AND json_extract(payload, '$.action') IN ({actions})
+                     AND json_extract(payload, '$.outcome') != 'rejected')
+                    OR (json_extract(payload, '$.event_type') = 'framework.lifecycle'
+                        AND json_extract(payload, '$.action') IN ('start', 'stop'))
+                    OR (json_extract(payload, '$.event_type') = 'printer.state'
+                        AND json_extract(payload, '$.action') IN ('shutdown', 'recovered'))
+                )
+                ORDER BY sequence DESC LIMIT 1
+            )
+            FROM (SELECT DISTINCT instance_id FROM events) AS printers
+        """
+        args = list(JOB_STATUS)
+        if instance_id:
+            query += ' WHERE printers.instance_id = ?'
+            args.append(instance_id)
+        with self._lock:
+            rows = self._connection.execute(query, args).fetchall()
+        jobs = []
+        stale_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+        for (payload,) in rows:
+            if not payload:
+                continue
+            event = validate_event(json.loads(payload))
+            action, kind = event['action'], event['event_type']
+            metadata = event.get('metadata', {})
+            if kind == 'framework.lifecycle':
+                status = 'Idle'
+                if action == 'stop':
+                    status = 'Offline'
+                elif metadata.get('deployment') == 'attach':
+                    status = 'Awaiting print data'
+            elif kind == 'printer.state':
+                status = 'Recovering' if action == 'shutdown' else 'Idle'
+            else:
+                state = metadata.get('state')
+                status = JOB_STATUS.get(state, JOB_STATUS[action]) if isinstance(state, str) else JOB_STATUS[action]
+            if status == 'Printing' and datetime.fromisoformat(event['timestamp']) < stale_at:
+                status = 'Last seen printing'
+            progress = metadata.get('progress')
+            if type(progress) not in (int, float) or not 0 <= progress <= 100:
+                progress = None
+            filename = metadata.get('filename')
+            jobs.append({'instance_id': event['instance_id'], 'filename': filename if isinstance(filename, str) else None,
+                         'status': status, 'progress': progress, 'timestamp': event['timestamp']})
+        return jobs
 
     def instances(self):
         with self._lock:

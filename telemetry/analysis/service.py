@@ -25,6 +25,7 @@ class Analyzer:
         # (instance, peer) -> recent (time, port) probes, for spotting port scans across services.
         self.probes = defaultdict(deque)
         self.reported = {}
+        self.generation = None
 
     def port_scan(self, event):
         """A finding when one address probes several honeypot ports within a minute (T1046)."""
@@ -53,6 +54,11 @@ class Analyzer:
 
     def process_once(self, *, limit=100):
         self.last_high_count = 0
+        generation = self.alerts.generation()
+        if generation != self.generation:
+            self.probes.clear()
+            self.reported.clear()
+            self.generation = generation
         first = self.evidence.read_events(limit=1)
         if not first: return {'processed': 0, 'findings': 0}
         source = sha256(f'{self.evidence.path}:{first[0]["event"]["event_id"]}:{RULE_VERSION}'.encode()).hexdigest()
@@ -61,7 +67,7 @@ class Analyzer:
         if not rows: return {'processed': 0, 'findings': 0}
         findings = [finding for row in rows for finding in (*classify_event(row['event']), *self.port_scan(row['event']))]
         self.last_high_count = sum(finding['severity'] == 'high' for finding in findings)
-        count = self.alerts.write_batch(findings, source=source, cursor=rows[-1]['sequence'])
+        count = self.alerts.write_batch(findings, source=source, cursor=rows[-1]['sequence'], generation=generation)
         return {'processed': len(rows), 'findings': count}
 
 

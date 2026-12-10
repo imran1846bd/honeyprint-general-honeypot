@@ -11,7 +11,7 @@ request=urllib.request.Request('http://127.0.0.1:7125'+args['path'],
  data=base64.b64decode(args['body']) if args['body'] is not None else None,
  headers=args['headers'],method=args['method'])
 try:
- response=urllib.request.urlopen(request,timeout=30)
+ response=urllib.request.urlopen(request,timeout=args['timeout'])
 except urllib.error.HTTPError as error:
  response=error
 with response:
@@ -84,18 +84,19 @@ asyncio.run(main())
 '''
 
 
-def request(environment, method, path, body=None, content_type='application/json'):
+def request(environment, method, path, body=None, content_type='application/json', *, timeout=30):
     if not path.startswith('/') or '\r' in path or '\n' in path or len(path)>8192:
         raise AdapterError('Invalid native API path')
     if body is not None and len(body)>1179648:
         raise AdapterError('Native request exceeds the upload limit')
     payload=json.dumps({'method':method,'path':path,
+                        'timeout':timeout,
                         'body':base64.b64encode(body).decode() if body is not None else None,
                         'headers':{'Content-Type':content_type}})
     try:
         result=subprocess.run(['docker','exec','-i',environment.name,'/opt/moonraker-env/bin/python',
                                '-c',HTTP_HELPER],input=payload,text=True,capture_output=True,
-                              timeout=35,check=True)
+                              timeout=timeout+3,check=True)
         if len(result.stdout)>3000000: raise ValueError()
         data=json.loads(result.stdout)
         return data['status'],data['content_type'],base64.b64decode(data['body'],validate=True)

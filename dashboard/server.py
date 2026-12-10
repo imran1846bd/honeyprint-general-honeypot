@@ -4,12 +4,14 @@ import argparse
 from collections import Counter
 from contextlib import closing
 import csv
+from datetime import datetime
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from core.quiet_http import QuietThreadingHTTPServer
 from io import StringIO
 import json
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 from threading import Lock
@@ -17,6 +19,7 @@ import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from dashboard.classification import BENIGN, describe_event, describe_rows, merge_prediction
+from dashboard.geo import Countries, add_origin, address, session_key
 from dashboard.taxonomy import ENTERPRISE_TACTICS, LABELS, enterprise_matrix
 from telemetry.analysis.alerts import validate_finding
 from telemetry.analysis.evidence import EvidenceReader
@@ -46,6 +49,7 @@ button{background:var(--accent);color:#fff;border-color:var(--accent);cursor:poi
 .actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:12px}.actions a{color:var(--accent)}
 .actions form{display:flex;gap:8px;align-items:center}.danger{background:transparent;color:var(--high);border-color:var(--high)}
 .table-wrap{overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px}
+.job-progress{display:block;width:8rem;accent-color:var(--accent);margin-bottom:3px}
 table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
 th{background:var(--head);font-size:12px;position:sticky;top:0}tr.sev-high td:first-child{box-shadow:inset 3px 0 var(--high)}
 tr.sev-medium td:first-child{box-shadow:inset 3px 0 var(--medium)}tr.sev-low td:first-child{box-shadow:inset 3px 0 var(--low)}
@@ -76,8 +80,22 @@ _SCRIPT = '''(() => {
   const $ = id => document.getElementById(id);
   const eventsBody = $('events-body'), status = $('live-status');
   const clearForm = $('clear-logs');
-  if (clearForm) clearForm.addEventListener('submit', event => {
-    if (!window.confirm('Delete captured logs and analysis findings? This cannot be undone.')) event.preventDefault();
+  if (clearForm) clearForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = clearForm.querySelector('button[type="submit"]');
+    if (button.disabled || !window.confirm('Delete captured logs and analysis findings? This cannot be undone.')) return;
+    button.disabled = true;
+    try {
+      const response = await fetch('/api/logs/clear-token', {cache: 'no-store'});
+      if (!response.ok) throw new Error('Token request failed');
+      const {token} = await response.json();
+      if (typeof token !== 'string' || !token) throw new Error('Missing token');
+      clearForm.elements.namedItem('token').value = token;
+      HTMLFormElement.prototype.submit.call(clearForm);
+    } catch (_) {
+      button.disabled = false;
+      window.alert('Could not prepare log clearing. Reload the dashboard and try again.');
+    }
   });
   const params = new URLSearchParams(location.search);
   const query = new URLSearchParams();
@@ -86,6 +104,10 @@ _SCRIPT = '''(() => {
     if (text != null) n.textContent = String(text); return n; };
   const td = (row, value, cls) => { const c = el('td', cls, value == null ? '' : value); row.appendChild(c); return c; };
   const brief = event => { const m = event.metadata || {};
+    if (event.event_type === 'network.connection' && Number.isInteger(m.port)) {
+      const service = m.service ? ' (' + m.service.toUpperCase() + ' listener)' : '';
+      return 'TCP port ' + m.port + service + (m.bytes_received === 0 ? ' · No data sent' : '');
+    }
     const page = m.from && m.page ? m.from + ' → ' + m.page : m.page;
     return [m.control, page, m.reason, m.filename, m.command, m.method, m.gcode, m.route, m.topic, m.topic_filter, m.status]
       .filter(v => v != null && v !== '').map(String).join(' · ').slice(0, 160) || 'Metadata'; };
@@ -115,7 +137,9 @@ _SCRIPT = '''(() => {
       row.className = 'sev-' + (v.severity || 'info');
       row.dataset.sequence = item.sequence;
       td(row, item.sequence, 'mono'); td(row, localTime(e.timestamp), 'time');
-      td(row, e.instance_id); td(row, e.source);
+      td(row, item.source_ip || '', 'mono');
+      td(row, item.country_code ? item.country + ' (' + item.country_code + ')' : item.country || '');
+      td(row, e.instance_id); td(row, item.channel || e.source);
       td(row, e.event_type, 'mono'); td(row, e.action + ' / ' + e.outcome);
       verdictCell(row, item);
       const am = item.am || {}, ac = td(row, item.process_mapping);
@@ -123,11 +147,13 @@ _SCRIPT = '''(() => {
         (am.honeypot_stage ? ' (HoneyPrint stage ' + am.honeypot_stage + ')' : '')));
       const c = el('td'), d = el('details');
       d.open = opened.has(String(item.sequence));
-      d.append(el('summary', null, brief(e)), el('pre', null, JSON.stringify(e.metadata || {}, null, 2)));
+      const group = item.probe_group;
+      const details = group || (item.related_click ? {...e.metadata, browser_click: item.related_click} : e.metadata || {});
+      d.append(el('summary', null, group ? group.summary : brief(e)), el('pre', null, JSON.stringify(details, null, 2)));
       c.appendChild(d); row.appendChild(c); frag.appendChild(row);
     }
     if (!items.length) { const r = el('tr'), c = el('td', 'empty', 'No interactions yet for this filter.');
-      c.colSpan = 9; r.appendChild(c); frag.appendChild(r); }
+      c.colSpan = 11; r.appendChild(c); frag.appendChild(r); }
     eventsBody.replaceChildren(frag);
   }
   function bars(target, counts) {
@@ -191,7 +217,9 @@ _SCRIPT = '''(() => {
         ['c-susp', s.suspicious], ['c-high', s.high], ['c-stream', s.print_stream_lines],
         ['c-find', s.findings_total]]) { const n = $(id); if (n) n.textContent = (v ?? 0).toLocaleString(); }
     renderMatrix(s); bars('by-technique', s.by_technique);
-    bars('by-channel', s.by_channel); bars('by-stage', s.by_stage); bars('by-component', s.by_component);
+    bars('by-channel', s.by_channel); bars('by-country', s.by_country); bars('by-stage', s.by_stage); bars('by-component', s.by_component);
+    $('country-credit').hidden = !s.country_database;
+    $('country-unavailable').hidden = s.country_database;
     const fb = $('findings-body');
     if (fb) { const frag = document.createDocumentFragment();
       for (const f of s.findings || []) { const r = el('tr');
@@ -209,13 +237,42 @@ _SCRIPT = '''(() => {
       pb.replaceChildren(frag); }
     const m = $('model-status'); if (m) m.textContent = s.model;
   }
+  function renderJobs(jobs) {
+    const target = $('jobs-body');
+    if (!target) return;
+    const frag = document.createDocumentFragment();
+    for (const job of jobs) {
+      const row = el('tr');
+      td(row, job.instance_id); td(row, job.filename || '—', 'mono'); td(row, job.status);
+      const cell = el('td');
+      if (job.progress != null) {
+        const meter = el('progress', 'job-progress');
+        meter.max = 100;
+        meter.value = job.progress;
+        meter.setAttribute('aria-label', 'Print progress');
+        cell.append(meter, document.createTextNode(job.progress.toLocaleString() + '%'));
+      } else {
+        cell.textContent = '—';
+      }
+      row.appendChild(cell);
+      td(row, localTime(job.timestamp), 'time');
+      frag.appendChild(row);
+    }
+    if (!jobs.length) {
+      const row = el('tr'), cell = el('td', 'empty', 'No print status recorded.');
+      cell.colSpan = 5; row.appendChild(cell); frag.appendChild(row);
+    }
+    target.replaceChildren(frag);
+  }
   let busy = false, tick = 0;
   async function refresh() {
     if (busy) return; busy = true;
     try {
       const response = await fetch('/api/live?' + query, {cache: 'no-store'});
       if (!response.ok) throw new Error('Evidence request failed');
-      renderEvents((await response.json()).events);
+      const live = await response.json();
+      renderEvents(live.events);
+      renderJobs(live.printer_jobs || []);
       if (tick++ % 3 === 0) {
         const s = await fetch('/api/summary?' + query, {cache: 'no-store'});
         if (s.ok) renderSummary(await s.json());
@@ -308,13 +365,86 @@ def matrix_layout():
     return layout
 
 
+def group_tcp_probes(rows):
+    """Collapse adjacent empty TCP connections from one peer within one second."""
+    grouped = []
+    key = first_time = None
+    for row in rows:
+        event = row['event']
+        meta = event.get('metadata') or {}
+        peer, port = meta.get('peer'), meta.get('port')
+        if (event['event_type'] != 'network.connection' or event['outcome'] != 'no_data'
+                or not peer or type(port) is not int):
+            key = None
+            grouped.append(row)
+            continue
+        current = (event['instance_id'], peer)
+        stamp = datetime.fromisoformat(event['timestamp'])
+        if current != key or abs((first_time - stamp).total_seconds()) > 1:
+            key, first_time = current, stamp
+            grouped.append(row)
+            continue
+        previous = grouped[-1]
+        group = previous.get('probe_group')
+        if group is None:
+            original = previous['event']
+            group = {'connections': [{'sequence': previous['sequence'], 'timestamp': original['timestamp'],
+                                      'port': original['metadata']['port'], 'service': original['metadata'].get('service')}]}
+            grouped[-1] = {**previous, 'probe_group': group}
+        group['connections'].append({'sequence': row['sequence'], 'timestamp': event['timestamp'],
+                                     'port': port, 'service': meta.get('service')})
+    for row in grouped:
+        group = row.get('probe_group')
+        if group is None:
+            continue
+        ports = sorted({connection['port'] for connection in group['connections']})
+        group['summary'] = f"{len(group['connections'])} probes · TCP ports {', '.join(map(str, ports))}"
+    return grouped
+
+
+def group_printer_controls(rows):
+    """Pair a browser click with its same-origin Klipper print-control request."""
+    controls = {
+        'printer.print.pause': {'pause', 'pause print', 'mdi-pause', 'icon#865d73'},
+        'printer.print.resume': {'resume', 'resume print', 'mdi-play'},
+        'printer.print.cancel': {'cancel', 'cancel print', 'stop print', 'mdi-stop'},
+        'printer.print.start': {'start print', 'print file'},
+    }
+
+    def pair(left, right):
+        for request, click in ((left, right), (right, left)):
+            rpc, ui = request['event'], click['event']
+            if (rpc['event_type'], ui['event_type'], ui['action']) != ('api.request', 'ui.interaction', 'click'):
+                continue
+            rpc_meta, ui_meta = rpc['metadata'], ui['metadata']
+            control = re.sub(r' \([^()]*\)$', '', ui_meta.get('control', '').lower())
+            if (rpc_meta.get('same_origin_browser') is True
+                    and control in controls.get(rpc_meta.get('method'), ())
+                    and rpc['instance_id'] == ui['instance_id']
+                    and rpc_meta.get('peer') and rpc_meta['peer'] == ui_meta.get('peer')
+                    and abs((datetime.fromisoformat(rpc['timestamp'])
+                             - datetime.fromisoformat(ui['timestamp'])).total_seconds()) <= 0.3):
+                return {**request, 'related_click': {'sequence': click['sequence'],
+                                                   'control': ui_meta['control'], 'page': ui_meta.get('page')}}
+
+    grouped = []
+    index = 0
+    while index < len(rows):
+        combined = pair(rows[index], rows[index + 1]) if index + 1 < len(rows) else None
+        grouped.append(combined or rows[index])
+        index += 2 if combined else 1
+    return grouped
+
+
 def summarize(rows):
-    by_category, by_technique, by_channel, by_stage, by_component = (Counter() for _ in range(5))
+    by_category, by_technique, by_channel, by_stage, by_component, by_country = (Counter() for _ in range(6))
     suspicious = high = 0  # suspicious = mapped to an ATT&CK technique
     for row in rows:
         v = row['verdict']
         by_category[v['section']] += 1
-        by_channel[row['event'].get('source', '')] += 1
+        by_channel[row.get('channel') or row['event'].get('source', '')] += 1
+        if row.get('source_ip'):
+            by_country[row.get('country') or 'Unknown'] += 1
         by_stage[row['process_mapping'].split(':')[0]] += 1
         by_component[(row.get('am') or {}).get('component', 'Unknown')] += 1
         if v['label'] != BENIGN:
@@ -324,7 +454,8 @@ def summarize(rows):
     return {'interactions': len(rows), 'suspicious': suspicious, 'high': high,
             'matrix': matrix_counts(rows),
             'by_category': dict(by_category), 'by_technique': dict(by_technique),
-            'by_channel': dict(by_channel), 'by_stage': dict(by_stage), 'by_component': dict(by_component)}
+            'by_channel': dict(by_channel), 'by_stage': dict(by_stage), 'by_component': dict(by_component),
+            'by_country': dict(by_country)}
 
 
 def _options(values, selected, blank):
@@ -355,11 +486,16 @@ def _verdict_html(row):
 
 
 def render_page(rows, findings, *, instance_id='', event_type='', cursor=0, page_size=100,
-                action_token=None, view='all', instances=(), model_status='', navigation=''):
+                action_token=None, view='all', instances=(), model_status='', navigation='', next_before=0):
     rows = [row if 'verdict' in row else {**describe_event(row['event']), **row} for row in rows]
     def text(value): return escape(str(value), quote=True)
     def brief(event):
         metadata = event.get('metadata') or {}
+        if event['event_type'] == 'network.connection' and type(metadata.get('port')) is int:
+            service = metadata.get('service')
+            listener = f' ({service.upper()} listener)' if isinstance(service, str) and service else ''
+            no_data = ' · No data sent' if metadata.get('bytes_received') == 0 else ''
+            return f"TCP port {metadata['port']}{listener}{no_data}"
         page = metadata.get('page')
         if page and metadata.get('from'):
             page = f"{metadata['from']} → {page}"
@@ -368,13 +504,17 @@ def render_page(rows, findings, *, instance_id='', event_type='', cursor=0, page
         return (' · '.join(str(value) for value in values if value is not None and value != '')[:160]
                 or 'Metadata')
     card = lambda key, label: f'<div class="card"><span>{label}</span><b id="{key}">–</b></div>'
+    job_table = '' if cursor else (
+        '<h2>Printer status</h2><div class="table-wrap"><table><thead><tr><th>Instance</th>'
+        '<th>G-code file</th><th>Status</th><th>Progress</th><th>Last observed</th>'
+        '</tr></thead><tbody id="jobs-body"><tr><td colspan="5">Loading printer status…</td></tr>'
+        '</tbody></table></div>')
     body = [f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HoneyPrint Evidence</title><style>{_STYLE}</style></head><body><main>',
-            '<div class="top"><div><h1>HoneyPrint Interactions</h1><p class="sub">Access and control activity across the honeypot. '
-            'Streamed print lines and background polls are summarised separately.</p>',
+            '<div class="top"><div><h1>HoneyPrint Interactions</h1><p class="sub">Access and control activity across the honeypot.</p>',
             '<span class="tag">Local SQLite evidence</span>',
             '<span class="tag" id="live-status">'+('Live · updates every 3 seconds' if cursor == 0 else 'Older events · static page')+'</span>',
             '<span class="tag" id="model-status">'+text(model_status or 'Rules only')+'</span></div></div>',
-            navigation, '<div class="cards">', card('c-total', 'Stored events'), card('c-inter', 'Recent interactions'),
+            navigation, job_table, '<div class="cards">', card('c-total', 'Stored events'), card('c-inter', 'Recent interactions'),
             card('c-susp', 'Mapped to ATT&amp;CK'), card('c-high', 'High severity'), card('c-stream', 'Print stream lines'),
             card('c-find', 'Rule findings'), '</div>',
             '<p class="note">Counts cover the latest 1000 interactions for the current filter.</p>',
@@ -387,6 +527,9 @@ def render_page(rows, findings, *, instance_id='', event_type='', cursor=0, page
             '<div class="grid2">',
             '<div class="card"><span>ATT&amp;CK techniques</span><div id="by-technique"></div></div>',
             '<div class="card"><span>Channel</span><div id="by-channel"></div></div>',
+            '<div class="card"><span>Country</span><div id="by-country"></div>'
+            '<small id="country-credit" hidden>IP location data by <a href="https://db-ip.com/">DB-IP Lite</a></small>'
+            '<small id="country-unavailable" hidden>Country database unavailable</small></div>',
             '<div class="card"><span>AM process stage</span><div id="by-stage"></div></div>',
             '<div class="card"><span>HoneyPrint component</span><div id="by-component"></div></div></div>',
             '<form class="filters" method="get">'
@@ -401,30 +544,36 @@ def render_page(rows, findings, *, instance_id='', event_type='', cursor=0, page
         body.append('<form id="clear-logs" method="post" action="/api/logs/clear">'
                     '<input type="hidden" name="token" value="'+text(action_token)+'">'
                     '<button class="danger" type="submit">Clear captured logs</button>'
-                    '<span class="note">Deletes captured events and findings; lifecycle markers remain.</span></form>')
+                    '<span class="note">Deletes captured interactions and findings.</span></form>')
     body.append('</div>')
     shown = 'captured events' if view == 'raw' else 'interactions'
     body.extend([f'<h2>Interactions</h2><p class="sub">Showing {len(rows)} most recent {shown}'+
                  (f' before sequence {cursor}' if cursor else '')+'. Classifications are indicators for review, not confirmed attacks. '
                  'Section = MITRE ATT&amp;CK tactic; below it the technique › sub-technique and its ID. <b>ML</b> = trained model; <b>Rule</b> = transparent rule used when the model is not confident enough or has not seen that event type.</p>',
-                 '<div class="table-wrap"><table><thead><tr><th>Seq</th><th>Time</th><th>Instance</th><th>Channel</th><th>Event</th><th>Action / outcome</th><th>Classification</th><th>AM process stage</th><th>Details</th></tr></thead><tbody id="events-body">'])
+                 '<div class="table-wrap"><table><thead><tr><th>Seq</th><th>Time</th><th>Source IP</th><th>Country</th><th>Instance</th><th>Channel</th><th>Event</th><th>Action / outcome</th><th>Classification</th><th>AM process stage</th><th>Details</th></tr></thead><tbody id="events-body">'])
     for row in rows:
         e = row['event']
         verdict, severity = _verdict_html(row)
-        details = text(json.dumps(e.get('metadata', {}), indent=2, ensure_ascii=False))
+        group = row.get('probe_group')
+        metadata = e.get('metadata', {})
+        if row.get('related_click'):
+            metadata = {**metadata, 'browser_click': row['related_click']}
+        details = text(json.dumps(group or metadata, indent=2, ensure_ascii=False))
         body.append(f'<tr class="sev-{text(severity)}" data-sequence="{text(row["sequence"])}">' + ''.join(
             '<td>'+text(v)+'</td>' for v in
-            [row['sequence'], e['timestamp'], e['instance_id'], e.get('source', ''), e['event_type'],
+            [row['sequence'], e['timestamp'], row.get('source_ip', ''),
+             (f"{row['country']} ({row['country_code']})" if row.get('country_code') else row.get('country', '')),
+             e['instance_id'], row.get('channel') or e.get('source', ''), e['event_type'],
              f"{e['action']} / {e['outcome']}"])
             + '<td>'+verdict+'</td><td>'+text(row['process_mapping'])
             + ('<div class="note">Component: '+text(row['am']['component'])+'</div>' if row.get('am') else '')+'</td>'
-            + '<td><details><summary>'+text(brief(e))+'</summary><pre>'+details+'</pre></details></td></tr>')
+            + '<td><details><summary>'+text(group['summary'] if group else brief(e))+'</summary><pre>'+details+'</pre></details></td></tr>')
     if not rows:
-        body.append('<tr><td class="empty" colspan="9">No interactions yet for this filter.</td></tr>')
+        body.append('<tr><td class="empty" colspan="11">No interactions yet for this filter.</td></tr>')
     body.append('</tbody></table></div>')
-    if len(rows) == page_size:
+    if next_before or len(rows) == page_size:
         query = urlencode({'instance': instance_id, 'type': event_type, 'view': view,
-                           'before': rows[-1]['sequence']})
+                           'before': next_before or rows[-1]['sequence']})
         body.append('<p><a href="/?'+text(query)+'">Next '+str(page_size)+' records</a></p>')
     body.append('<h2>Rule findings</h2><p class="sub">Grouped by rule. Indicators require context and do not confirm an attack.</p>'
                 '<div class="table-wrap"><table><thead><tr><th>Severity</th><th>Rule</th><th>Observation</th><th>Count</th><th>Instances</th><th>Latest</th></tr></thead><tbody id="findings-body">')
@@ -439,21 +588,28 @@ def render_page(rows, findings, *, instance_id='', event_type='', cursor=0, page
     return ''.join(body)
 
 
-def clear_logs(database, alerts=None, *, timeout=5):
-    """Remove captured evidence while preserving lifecycle readiness markers."""
+def clear_logs(database, alerts=None, *, timeout=5, preserve_lifecycle=False):
+    """Erase captured rows and invalidate work read by analysis before the clear."""
     with closing(sqlite3.connect(database, timeout=timeout)) as connection:
+        connection.execute('PRAGMA main.secure_delete=ON')
         if alerts is not None:
             connection.execute('ATTACH DATABASE ? AS analysis', (str(alerts),))
+            connection.execute('PRAGMA analysis.secure_delete=ON')
         with connection:
+            connection.execute('BEGIN IMMEDIATE')
             if alerts is not None:
-                if connection.execute("SELECT 1 FROM analysis.sqlite_master WHERE type='table' AND name='findings'").fetchone():
-                    connection.execute('DELETE FROM analysis.findings')
-                if connection.execute("SELECT 1 FROM analysis.sqlite_master WHERE type='table' AND name='ml_predictions'").fetchone():
-                    connection.execute('DELETE FROM analysis.ml_predictions')
-                if connection.execute("SELECT 1 FROM analysis.sqlite_master WHERE type='table' AND name='ml_control'").fetchone():
-                    connection.execute("UPDATE analysis.ml_control SET value=value+1 WHERE key='generation'")
-            cursor = connection.execute("DELETE FROM events WHERE json_extract(payload, '$.event_type') != 'framework.lifecycle'")
-            return cursor.rowcount
+                for table in ('findings', 'cursors', 'ml_predictions'):
+                    if connection.execute("SELECT 1 FROM analysis.sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                        connection.execute(f'DELETE FROM analysis.{table}')
+                connection.execute('CREATE TABLE IF NOT EXISTS analysis.ml_control (key TEXT PRIMARY KEY, value INTEGER NOT NULL)')
+                connection.execute("INSERT INTO analysis.ml_control VALUES ('generation', 1) "
+                                   "ON CONFLICT(key) DO UPDATE SET value=value+1")
+            predicate = " WHERE json_extract(payload, '$.event_type') != 'framework.lifecycle'" if preserve_lifecycle else ''
+            removed = connection.execute('DELETE FROM events' + predicate).rowcount
+        connection.execute('PRAGMA main.wal_checkpoint(TRUNCATE)')
+        if alerts is not None:
+            connection.execute('PRAGMA analysis.wal_checkpoint(TRUNCATE)')
+        return removed
 
 
 def model_label(predictions, timeout=5):
@@ -479,6 +635,44 @@ def create_server(database: Path, *, alerts: Path | None = None, predictions: Pa
     predictions = Path(predictions).resolve(strict=True) if predictions else None
     action_token = secrets.token_urlsafe(32)
     slow_cache, slow_lock = {}, Lock()
+    countries = Countries.find(database)
+    sessions = {}
+    session_lock = Lock()
+
+    def origin(rows):
+        """Add each row's source address and country; console commands inherit their session's address."""
+        with session_lock:
+            if len(sessions) > 5000:
+                sessions.clear()
+            add_origin(rows, countries, sessions)
+            missing = {session_key(row['event']) for row in rows
+                       if not row['source_ip'] and row['event'].get('session_id')
+                       and session_key(row['event']) not in sessions}
+            if not missing:
+                return rows
+            try:
+                with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True,
+                                             timeout=sqlite_timeout)) as connection:
+                    matches = connection.execute("""
+                        SELECT instance_id, json_extract(payload, '$.session_id'), payload
+                        FROM events
+                        WHERE json_extract(payload, '$.session_id') IN
+                            (SELECT value FROM json_each(?))
+                        AND coalesce(json_extract(payload, '$.metadata.peer'),
+                                     json_extract(payload, '$.metadata.ip'),
+                                     json_extract(payload, '$.metadata.client_ip')) IS NOT NULL
+                        ORDER BY sequence
+                    """, (json.dumps(sorted({session for _, session in missing})),))
+                    for instance, session, payload in matches:
+                        key = (instance, session)
+                        if key in missing and (ip := address(json.loads(payload))):
+                            sessions[key] = ip
+                            missing.remove(key)
+                            if not missing:
+                                break
+            except sqlite3.Error:
+                return rows
+            return add_origin(rows, countries, sessions)
 
     def cached(key, ttl, compute):
         """Cache full-table aggregates so live refreshes stay cheap."""
@@ -496,14 +690,14 @@ def create_server(database: Path, *, alerts: Path | None = None, predictions: Pa
             rows = reader.read_latest_events(before_sequence=before, limit=limit,
                                              instance_id=instance or None, event_type=kind or None,
                                              interactions_only=view != 'raw')
-            return add_predictions(describe_rows(rows), predictions, timeout=sqlite_timeout)
+            return origin(add_predictions(describe_rows(rows), predictions, timeout=sqlite_timeout))
         selected, cursor = [], before
         for _ in range(5):  # bounded scan for suspicious rows
             rows = reader.read_latest_events(before_sequence=cursor, limit=1000,
                                              instance_id=instance or None, event_type=kind or None,
                                              interactions_only=True)
             if not rows: break
-            merged = add_predictions(describe_rows(rows), predictions, timeout=sqlite_timeout)
+            merged = origin(add_predictions(describe_rows(rows), predictions, timeout=sqlite_timeout))
             selected.extend(row for row in merged if row['verdict']['severity'] in ('medium', 'high'))
             cursor = rows[-1]['sequence']
             if len(selected) >= limit or cursor <= 1: break
@@ -551,13 +745,14 @@ def create_server(database: Path, *, alerts: Path | None = None, predictions: Pa
                                          'attack_classification','process_mapping','ml_confidence','ml_status',
                                          'category','severity','classification_basis',
                                          'mitre_candidate','mitre_name','mitre_domain','mitre_tactics',
-                                         'component','honeypot_stage','am_stage','am_layer','am_element'))
+                                         'component','honeypot_stage','am_stage','am_layer','am_element',
+                                         'source_ip','country_code','country'))
                         self.wfile.write(writer_buffer.getvalue().encode('utf-8'))
                         cursor = connection.execute('SELECT sequence,payload FROM events ORDER BY sequence')
                         while batch := cursor.fetchmany(500):
                             rows = describe_rows([{'sequence': sequence, 'event': json.loads(payload)}
                                                   for sequence, payload in batch])
-                            rows = add_predictions(rows, predictions, timeout=sqlite_timeout)
+                            rows = origin(add_predictions(rows, predictions, timeout=sqlite_timeout))
                             writer_buffer.seek(0); writer_buffer.truncate(0)
                             for row in rows:
                                 event = row['event']
@@ -573,7 +768,8 @@ def create_server(database: Path, *, alerts: Path | None = None, predictions: Pa
                                     verdict.get('mitre', ''), verdict.get('mitre_name', ''),
                                     verdict.get('mitre_domain', ''), verdict.get('mitre_tactics', ''),
                                     *[row['am'].get(key, '') for key in
-                                      ('component', 'honeypot_stage', 'am_stage', 'am_layer', 'am_element')]])
+                                      ('component', 'honeypot_stage', 'am_stage', 'am_layer', 'am_element')],
+                                    row.get('source_ip', ''), row.get('country_code', ''), row.get('country', '')])
                             self.wfile.write(writer_buffer.getvalue().encode('utf-8'))
                     return
                 if route.path == '/health':
@@ -584,6 +780,8 @@ def create_server(database: Path, *, alerts: Path | None = None, predictions: Pa
                     self.respond(200, cached(('layout',), 3600, matrix_layout)); return
                 if route.path == '/dashboard.js':
                     self.respond(200, _SCRIPT, 'application/javascript; charset=utf-8'); return
+                if route.path == '/api/logs/clear-token' and not route.query:
+                    self.respond(200, {'token': action_token}); return
                 if route.path not in ('/', '/api/events', '/api/alerts', '/api/live', '/api/summary'):
                     self.respond(404, {'error': 'unknown endpoint'}); return
                 query = parse_qs(route.query, max_num_fields=8)
@@ -599,7 +797,8 @@ def create_server(database: Path, *, alerts: Path | None = None, predictions: Pa
                     if route.path == '/api/summary':
                         rows = interactions(reader, before=0, instance=instance, kind=kind,
                                             view='all', limit=1000)
-                        summary = summarize(rows)
+                        summary = summarize(group_tcp_probes(group_printer_controls(rows)))
+                        summary['country_database'] = countries.loaded
                         with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True,
                                                      timeout=sqlite_timeout)) as connection:
                             summary['total_events'] = connection.execute(
@@ -615,26 +814,34 @@ def create_server(database: Path, *, alerts: Path | None = None, predictions: Pa
                         summary['findings_total'] = sum(item['count'] for item in grouped)
                         summary['model'] = cached(('model',), 30, lambda: model_label(predictions, sqlite_timeout))
                         self.respond(200, summary); return
+                    next_before = 0
                     if route.path == '/api/events':
-                        rows = add_predictions(describe_rows(reader.read_events(
+                        rows = origin(add_predictions(describe_rows(reader.read_events(
                             after_sequence=cursor, limit=page_size,
                             instance_id=instance or None, event_type=kind or None)),
-                            predictions, timeout=sqlite_timeout)
+                            predictions, timeout=sqlite_timeout))
                     else:
                         rows = interactions(reader, before=before, instance=instance, kind=kind,
                                             view=view, limit=page_size)
+                        if len(rows) == page_size:
+                            next_before = rows[-1]['sequence']
+                        if view != 'raw':
+                            rows = group_tcp_probes(group_printer_controls(rows))
                     instances = reader.instances() if route.path == '/' else ()
+                    jobs = reader.latest_print_jobs(instance_id=instance or None) if route.path == '/api/live' else ()
                 findings = (read_findings(alerts, instance_id=instance or None, limit=page_size,
                                           timeout=sqlite_timeout) if rows or route.path == '/api/alerts' else [])
                 if route.path == '/api/events': self.respond(200, rows)
                 elif route.path == '/api/alerts': self.respond(200, findings)
-                elif route.path == '/api/live': self.respond(200, {'events': rows, 'findings': findings})
+                elif route.path == '/api/live':
+                    self.respond(200, {'events': rows, 'findings': findings, 'printer_jobs': jobs})
                 else: self.respond(200, render_page(rows, findings, instance_id=instance,
                                                     event_type=kind, cursor=before, page_size=page_size,
                                                     action_token=action_token, view=view,
                                                     instances=instances,
                                                     model_status=model_label(predictions, sqlite_timeout),
-                                                    navigation=access.navigation(self.monitor_session) if access else ''),
+                                                    navigation=access.navigation(self.monitor_session) if access else '',
+                                                    next_before=next_before),
                                    'text/html; charset=utf-8')
             except (ValueError, OverflowError): self.respond(400, {'error': 'invalid query or evidence'})
             except (OSError, sqlite3.Error): self.respond(503, {'error': 'evidence unavailable'})
@@ -645,9 +852,14 @@ def create_server(database: Path, *, alerts: Path | None = None, predictions: Pa
                 self.respond(405, {'error': 'unsupported dashboard action'}); return
             try:
                 length = int(self.headers.get('Content-Length', '0'))
+                if access is None:
+                    allowed_origins = (None, *(f'http://{name}:{self.server.server_port}'
+                                               for name in ('127.0.0.1', 'localhost', '[::1]')))
+                else:
+                    # The authenticated monitor validates Host, including the browser's SSM forwarding port.
+                    allowed_origins = (None, 'null', f"http://{self.headers.get('Host', '')}")
                 if (not 1 <= length <= 512 or self.headers.get('Content-Type') != 'application/x-www-form-urlencoded'
-                        or self.headers.get('Origin') not in (None, *(f'http://{name}:{self.server.server_port}'
-                                                                     for name in ('127.0.0.1', 'localhost', '[::1]')))):
+                        or self.headers.get('Origin') not in allowed_origins):
                     raise ValueError()
                 form = parse_qs(self.rfile.read(length).decode('ascii'), strict_parsing=True)
                 if set(form) != {'token'} or len(form['token']) != 1:
@@ -656,8 +868,10 @@ def create_server(database: Path, *, alerts: Path | None = None, predictions: Pa
                     # The page was loaded before the dashboard restarted; its token is out of date.
                     self.respond(409, {'error': 'this page is out of date; reload the dashboard and try again'})
                     return
-                clear_logs(database, alerts or predictions, timeout=sqlite_timeout)
+                clear_logs(database, alerts or predictions, timeout=sqlite_timeout,
+                           preserve_lifecycle=access is not None)
                 with slow_lock: slow_cache.clear()
+                with session_lock: sessions.clear()
                 self.send_response(303); self.send_header('Location', '/')
                 self.send_header('Content-Length', '0'); self.end_headers()
             except (ValueError, UnicodeError): self.respond(403, {'error': 'clear request rejected'})

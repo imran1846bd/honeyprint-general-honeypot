@@ -12,6 +12,7 @@ SupplementaryGroups=hp-evidence
 WorkingDirectory=/opt/honeyprint-klipper/current
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=TZ=UTC
+Environment=HONEYPRINT_GEOIP_FILE=/data/honeyprint/klipper/geoip/country.csv.gz
 ExecStart=/opt/honeyprint-klipper/current/.venv/bin/python -m deployment.aws.klipper.monitor
 Restart=on-failure
 RestartSec=5

@@ -8,6 +8,7 @@ from core.gcode_files import safe_label, valid_directory, valid_gcode_name
 import select
 import struct
 import threading
+import time
 from adapters.klipper.native_transport import websocket
 
 MAX_MESSAGE=1048576
@@ -29,6 +30,7 @@ RPC_METHODS={
 
 
 def command_events(script, emit):
+    recorded = False
     for line in script.splitlines()[:1000]:
         words=line.split(';',1)[0].split()
         if words:
@@ -46,6 +48,8 @@ def command_events(script, emit):
                             metadata['parameter_'+match.group(1).lower()] = value
             emit({'source':'klipper','event_type':'printer.command','action':'submit',
                   'outcome':'observed','simulation':True,'metadata':metadata})
+            recorded = True
+    return recorded
 
 
 def read_exact(stream,size):
@@ -99,6 +103,8 @@ def validate_rpc(message):
 def validate_rpc_item(data):
     if not isinstance(data, dict) or data.get('jsonrpc') != '2.0' or not isinstance(data.get('method'), str):
         raise ValueError('Invalid JSON-RPC request')
+    if data.get('id') is not None and type(data['id']) not in (str, int):
+        raise ValueError('Invalid JSON-RPC request ID')
     if data['method'] not in RPC_METHODS:
         raise ValueError('Unsupported RPC')
     params=data.get('params',{})
@@ -120,7 +126,7 @@ def validate_rpc_item(data):
     return data
 
 
-def check_message(message, emit):
+def check_message(message, emit, background_metadata=None, *, same_origin_browser=False):
     """Validate all members before forwarding a Moonraker JSON-RPC batch."""
     try:
         payload = json.loads(message)
@@ -150,6 +156,8 @@ def check_message(message, emit):
         metadata = rpc_files(params)
         if isinstance(method, str):
             metadata['method'] = safe_label(method, 96)
+        if same_origin_browser:
+            metadata['same_origin_browser'] = True
         if batch:
             metadata['batch_size'] = len(requests)
         if rejected:
@@ -161,16 +169,49 @@ def check_message(message, emit):
             responses.append({'jsonrpc': '2.0', 'id': ident if type(ident) in (str, int) else None,
                               'error': {'code': -32601 if error == 'Unsupported RPC' else -32600,
                                         'message': reason}})
-        emit({'source': 'klipper', 'event_type': 'api.request', 'action': 'rpc',
-              'outcome': 'rejected' if rejected else 'observed', 'simulation': True, 'metadata': metadata})
-        if not rejected and method == 'printer.gcode.script':
-            command_events(params['script'], emit)
+        background = (not rejected and not batch and method == 'server.files.metadata'
+                      and background_metadata is not None and background_metadata((params or {}).get('filename')))
+        if not rejected and method == 'printer.gcode.script' and command_events(params['script'], emit):
+            metadata['command_captured'] = True
+        if not background:
+            emit({'source': 'klipper', 'event_type': 'api.request', 'action': 'rpc',
+                  'outcome': 'rejected' if rejected else 'observed', 'simulation': True, 'metadata': metadata})
     if rejected:
         return responses if batch else responses[0]
     return None
 
 
-def serve(handler,environment,emit,stopping):
+class StockMetadataLookup:
+    """Allow one current-file lookup after a stock filename reaches this browser."""
+
+    def __init__(self, owns):
+        self.owns = owns
+        self.pending = None
+        self.lock = threading.Lock()
+
+    def observe(self, message):
+        if 'print_stats' not in message:
+            return
+        data = json.loads(message)
+        if not isinstance(data, dict) or data.get('method') != 'notify_status_update':
+            return
+        params = data.get('params')
+        status = params[0] if isinstance(params, list) and params else None
+        job = status.get('print_stats') if isinstance(status, dict) else None
+        if isinstance(job, dict) and 'filename' in job:
+            name = job['filename']
+            with self.lock:
+                self.pending = (name, time.monotonic() + 3) if isinstance(name, str) and self.owns(name) else None
+
+    def consume(self, name):
+        with self.lock:
+            if self.pending and name == self.pending[0] and time.monotonic() <= self.pending[1]:
+                self.pending = None
+                return True
+        return False
+
+
+def serve(handler,environment,emit,stopping,disguise=None, stock_print=None):
     key=handler.headers.get('Sec-WebSocket-Key','')
     try:
         if handler.headers.get('Sec-WebSocket-Version')!='13' or len(base64.b64decode(key,validate=True))!=16:
@@ -178,7 +219,11 @@ def serve(handler,environment,emit,stopping):
     except ValueError:
         handler.send_error(400);return
     process=websocket(environment)
-    done=threading.Event();lock=threading.Lock();receiver=None
+    done=threading.Event();lock=threading.Lock();receiver=None;pending={}
+    host = handler.headers.get('Host')
+    origin = handler.headers.get('Origin')
+    lookup = StockMetadataLookup(stock_print) if stock_print and host and origin in (
+        f'http://{host}', f'https://{host}') else None
     try:
         if not select.select([process.stdout],[],[],8)[0]: raise TimeoutError()
         hello=json.loads(process.stdout.readline(MAX_MESSAGE+1))
@@ -195,8 +240,10 @@ def serve(handler,environment,emit,stopping):
                 while not done.is_set() and not stopping.is_set():
                     line=process.stdout.readline(MAX_MESSAGE*6+1)
                     if not line or len(line)>MAX_MESSAGE*6: break
-                    message=json.loads(line)['message'].encode()
-                    write_frame(handler.connection,lock,1,message)
+                    message=json.loads(line)['message']
+                    if disguise is not None: message=disguise.rpc_response(message,pending)
+                    if lookup is not None: lookup.observe(message)
+                    write_frame(handler.connection,lock,1,message.encode())
             except Exception: pass
             finally:
                 done.set()
@@ -222,10 +269,12 @@ def serve(handler,environment,emit,stopping):
             if len(fragmented)>MAX_MESSAGE: raise ValueError('Message limit')
             if not final: continue
             in_fragment=False;message=fragmented.decode('utf-8')
-            response = check_message(message, emit)
+            response = check_message(message, emit, lookup.consume if lookup else None,
+                                     same_origin_browser=lookup is not None)
             if response is not None:
                 write_frame(handler.connection, lock, 1, json.dumps(response).encode())
                 continue
+            if disguise is not None: message=disguise.rpc_request(message,pending)
             process.stdin.write(json.dumps({'message':message}, ensure_ascii=False).encode()+b'\n');process.stdin.flush()
     except Exception:
         if not receiver:

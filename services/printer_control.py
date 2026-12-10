@@ -1,4 +1,4 @@
-"""Bounded control of the selected, locally managed virtual printer.
+"""Bounded control of the selected, locally managed printer.
 
 The network consoles never execute a host shell. Only the commands below are
 translated to the selected platform's loopback API.
@@ -30,25 +30,25 @@ FILENAME = _GcodeName()
 MAX_UPLOAD = 1048576
 
 COMMANDS = (
-    'status / temperature: read current virtual printer state',
-    'position / M114: read virtual coordinates (after connection; if supported)',
+    'status / temperature: read current printer state',
+    'position / M114: read coordinates (after connection; if supported)',
     'gcodes: list available G-code with examples',
     'files: list uploaded G-code files',
     'upload NAME.gcode: enter G-code lines; finish with a single . line',
     'show NAME.gcode: preview a G-code file',
     'select NAME.gcode: load a file without starting it (OctoPrint/custom)',
     'print NAME.gcode: start an uploaded G-code file',
-    'home: home the virtual axes (G28)',
-    'move X10 Y10 F600: request virtual motion (G1)',
-    'heat 180 / bed 50 / cooldown: set virtual temperature targets',
+    'home: home the axes (G28)',
+    'move X10 Y10 F600: request motion (G1)',
+    'heat 180 / bed 50 / cooldown: set temperature targets',
     'run G1 X10 F600: send one allowed G-code directly',
-    'connect: connect OctoPrint to its virtual printer',
+    'connect: connect OctoPrint to the printer',
     'start / pause / resume / cancel: control a prepared print job',
     'job: show the selected file and current print progress',
 )
 
 GCODE_HELP = (
-    'G0/G1 X.. Y.. Z.. E.. F..  virtual motion/extrusion',
+    'G0/G1 X.. Y.. Z.. E.. F..  motion/extrusion',
     'G28  home axes; G90/G91  absolute/relative positioning',
     'M82/M83  absolute/relative extrusion',
     'M104 S..  hotend target; M140 S..  bed target',
@@ -310,25 +310,25 @@ class PrinterControl:
                     f"B:{state['bed']:.1f} /{state['bed_target']:.1f}", state)
         if verb == 'm114':
             if self.platform == 'octoprint' and not self.main_variant:
-                before = self._request('GET', '/api/plugin/honeyprint_audit').get('position_sequence', 0)
+                before = self._request('GET', '/api/plugin/job_history').get('position_sequence', 0)
                 self._send_gcode('M114')
                 deadline = time.monotonic() + 3
                 while time.monotonic() < deadline:
-                    data = self._request('GET', '/api/plugin/honeyprint_audit')
+                    data = self._request('GET', '/api/plugin/job_history')
                     position = data.get('position')
                     if data.get('position_sequence', 0) > before and isinstance(position, dict):
                         return f"Position: X:{position['x']:.2f} Y:{position['y']:.2f} Z:{position['z']:.2f}", self.snapshot()
                     time.sleep(0.1)
-                raise ControlError('No position reply from the virtual printer; connect it and try again')
+                raise ControlError('No position reply from the printer; connect it and try again')
             state = self.snapshot()
             if 'position' not in state:
                 raise ControlError('Position unavailable')
             return f"Position: {state['position']}", state
         if verb == 'm115':
-            return f'FIRMWARE_NAME:HoneyPrint {self.platform} Virtual Printer', self.snapshot()
+            return 'FIRMWARE_NAME:Marlin 2.1.2.1 (Dec  1 2026) PROTOCOL_VERSION:1.0 MACHINE_TYPE:Ender-3'  if self.platform != 'klipper' else 'FIRMWARE_NAME:Klipper v0.12.0 PROTOCOL_VERSION:1.0', self.snapshot()
         if verb == 'connect' and self.platform == 'octoprint':
             self._request('POST', '/api/connection', {'command': 'connect', 'port': 'VIRTUAL'})
-            return 'Virtual printer connection requested', {'state': 'connecting'}
+            return 'Connecting to printer', {'state': 'connecting'}
         if verb in ('start', 'pause', 'resume', 'cancel'):
             if verb == 'start' and self.platform == 'octoprint' and not self.snapshot().get('job'):
                 raise ControlError('No G-code file selected. Upload a file, then select NAME.gcode')

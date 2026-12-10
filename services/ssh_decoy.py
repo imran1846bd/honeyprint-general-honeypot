@@ -22,7 +22,7 @@ from services.printer_control import PrinterControl, ControlError, FILENAME, MAX
 from services.command_features import command_features
 
 
-PROMPT = b'printer@honeyprint:~$ '
+PROMPT = b'pi@mainsailos:~$ '
 MAX_COMMAND = 4096
 
 
@@ -35,7 +35,7 @@ def command_metadata(command):
 
 
 def response(command, control=None):
-    """Return a bounded virtual-printer reply without invoking a host shell."""
+    """Return a bounded printer-console reply without invoking a host shell."""
     verb = command.strip().split(' ', 1)[0].lower()
     if verb in ('exit', 'logout'):
         return b'logout\r\n', 0, True
@@ -53,14 +53,14 @@ def response(command, control=None):
     if verb in ('status', 'm105'):
         return b'Printer: idle\r\nT:25.0 /0.0 B:25.0 /0.0\r\n', 0, False
     if verb == 'm115':
-        return b'FIRMWARE_NAME:HoneyPrint Virtual Printer\r\n', 0, False
+        return b'FIRMWARE_NAME:Klipper v0.12.0 PROTOCOL_VERSION:1.0\r\n', 0, False
     if verb == 'ls':
         return b'jobs  logs  printer.cfg\r\n', 0, False
     if verb == 'pwd':
-        return b'/home/printer\r\n', 0, False
+        return b'/home/pi\r\n', 0, False
     if verb == 'whoami':
-        return b'printer\r\n', 0, False
-    return b'Command unavailable in virtual printer console\r\n', 127, False
+        return b'pi\r\n', 0, False
+    return b'Unknown command\r\n', 127, False
 
 
 class DecoySession(paramiko.ServerInterface):
@@ -217,7 +217,7 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
                             channel.sendall(reply)
                             channel.send_exit_status(code)
                             continue
-                        channel.sendall(b'HoneyPrint virtual printer console\r\n' + PROMPT)
+                        channel.sendall(b'Linux mainsailos 6.1.21-v8+ #1642 SMP PREEMPT aarch64\r\n\r\nLast login: Mon Dec  7 21:14:09 2026 from 192.168.1.20\r\n' + PROMPT)
                         buffer = bytearray()
                         upload_name = None
                         upload_lines = bytearray()

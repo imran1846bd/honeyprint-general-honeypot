@@ -15,6 +15,7 @@ from core.instance_builder import build_instances
 from core.lifecycle_manager import LifecycleManager
 from deployment.control import ControlServer
 from telemetry.collector import Collector
+from telemetry.interaction_capture import is_interaction
 from telemetry.normalizer import normalize_event
 
 
@@ -30,11 +31,12 @@ class FrameworkRuntime:
     Custom adapters use the same registered contracts. No YAML code is imported.
     """
 
-    def __init__(self, config, registry, *, base_dir: Path, runtime_dir: Path):
+    def __init__(self, config, registry, *, base_dir: Path, runtime_dir: Path, interaction_only=False):
         self.config = config
         self.registry = registry
         self.base_dir = Path(base_dir)
         self.runtime_dir = Path(runtime_dir).absolute()
+        self.interaction_only = interaction_only
         self.stop_event = threading.Event()
         self.settings = resolve_settings(config.get('runtime', {}))
         self.disk_monitor=DiskSpaceMonitor([self.runtime_dir, artifact_root(self.runtime_dir,self.settings)], self.settings['disk_warning_bytes'])
@@ -48,6 +50,8 @@ class FrameworkRuntime:
         sink = self.bus.sink(instance_id=instance_id, platform=platform)
         flags = self.config['telemetry']
         def capture(event):
+            if self.interaction_only and not is_interaction(event):
+                return True
             category = ('capture_requests' if event.get('event_type') in (
                             'http.request', 'api.request', 'ui.interaction', 'auth.login', 'auth.logout')
                         else 'capture_commands' if event.get('event_type') == 'printer.command'
@@ -112,7 +116,8 @@ class FrameworkRuntime:
                     if self.stop_event.wait(min(self.settings['collector_interval_seconds'], self.settings['health_interval_seconds'])) or time.monotonic() >= deadline:
                         raise FrameworkRuntimeError('Instance did not reach verified readiness')
                     report = controller.check_health()
-                self._lifecycle_event(instance, 'start')
+                if not self.interaction_only:
+                    self._lifecycle_event(instance, 'start')
                 if on_ready:
                     on_ready(instance, report)
             started = time.monotonic()
@@ -147,7 +152,7 @@ class FrameworkRuntime:
             for controller in reversed(self._controllers):
                 try:
                     controller.stop()
-                    if self._collector:
+                    if self._collector and not self.interaction_only:
                         self._lifecycle_event(controller.instance, 'stop')
                 except Exception:
                     cleanup_failures.append(controller.instance.instance_id)

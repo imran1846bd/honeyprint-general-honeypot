@@ -67,6 +67,14 @@ aws ssm start-session --target INSTANCE_ID --document-name AWS-StartPortForwardi
 
 Open `http://localhost:8090`. On an initialized deployment use **admin / admin** once and immediately set a new password of at least 12 bytes. Change the username on the same screen if desired. Until the password changes, the dashboard, interactions API, CSV and evidence downloads stay locked. The browser uses local HTTP to the encrypted SSM tunnel. Keep the listener private. Credential updates revoke existing sessions. Recovery uses a terminal and leaves the evidence untouched.
 
+Install or refresh the country database from the EC2 shell.
+
+```bash
+sudo bash deployment/aws/klipper/update-geoip.sh
+```
+
+The Interactions page and CSV show the observed source IP and its approximate country when available. Country lookup uses the locally stored DB-IP Lite database. The update reloads the private dashboard. The network capture service continues recording separately, including traffic that never completes an application connection.
+
 ## C. Operations
 
 Run these in the EC2 checkout. The installed source and its Python environment are under `/opt/honeyprint-klipper/current`. Dashboard credentials, event SQLite and evidence remain on EBS. systemd starts the recorder independently of the public application on reboot.

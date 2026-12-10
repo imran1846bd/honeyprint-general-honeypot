@@ -167,9 +167,11 @@ def warm_start(evidence, state, recent=100):
     return cursor
 
 
-def process(evidence, db, model, metadata, model_id, state, cursor, limit=100):
+def process(evidence, db, model, metadata, model_id, state, cursor, limit=100, *, generation=None):
     import numpy as np
     import pandas as pd
+    if generation is None:
+        generation = db.execute("SELECT value FROM ml_control WHERE key='generation'").fetchone()[0]
     rows = evidence.read_events(after_sequence=cursor, limit=limit)
     pending = []
     scored = []
@@ -213,6 +215,9 @@ def process(evidence, db, model, metadata, model_id, state, cursor, limit=100):
                             subsection, confidence, status, describe_event(event)['process_mapping'], model_id))
     if pending:
         with db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("SELECT value FROM ml_control WHERE key='generation'").fetchone()[0] != generation:
+                return cursor, 0
             db.executemany('''INSERT INTO ml_predictions VALUES (?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(event_id) DO UPDATE SET section=excluded.section,
                 subsection=excluded.subsection,confidence=excluded.confidence,
@@ -230,6 +235,8 @@ def main(argv=None):
     model, metadata, model_id = load_model(args.model_zip)
     db = open_store(args.predictions)
     try:
+        with db:
+            db.execute('DELETE FROM ml_predictions WHERE model_id != ?', (model_id,))
         with EvidenceReader(args.database) as evidence:
             state = FeatureState()
             cursor = warm_start(evidence, state)
@@ -244,10 +251,11 @@ def main(argv=None):
                     generation, state, cursor = current, FeatureState(), 0
                     backfill_state, backfill_cursor, backfill_target = FeatureState(), 0, 0
                     with db: db.execute('DELETE FROM ml_predictions')
-                cursor, count = process(evidence, db, model, metadata, model_id, state, cursor)
+                cursor, count = process(evidence, db, model, metadata, model_id, state, cursor,
+                                        generation=generation)
                 if backfill_cursor < backfill_target:
                     backfill_cursor, _ = process(evidence, db, model, metadata, model_id,
-                                                 backfill_state, backfill_cursor, limit=500)
+                                                 backfill_state, backfill_cursor, limit=500, generation=generation)
                 if not count and backfill_cursor >= backfill_target:
                     time.sleep(args.interval)
     except KeyboardInterrupt:

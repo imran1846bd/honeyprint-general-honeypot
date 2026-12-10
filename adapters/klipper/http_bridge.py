@@ -28,6 +28,7 @@ GET_ROUTES={
  '/server/database/list','/server/database/item','/server/history/list','/server/history/totals',
  '/server/webcams/list','/server/announcements/list','/server/job_queue/status',
  '/machine/system_info','/machine/proc_stats','/machine/update/status','/access/oneshot_token',
+ '/server/files/roots',
 }
 POST_ROUTES={
  '/printer/gcode/script','/printer/emergency_stop','/printer/restart','/printer/firmware_restart',
@@ -37,7 +38,7 @@ POST_ROUTES={
 
 
 LOOPBACK_NAMES=('127.0.0.1','localhost','[::1]')
-CAPTURE_TAG = b'<script src="/honeyprint-interactions.js"></script>'
+CAPTURE_TAG = b'<script src="/assets/vendor-3f9c1a7e.js"></script>'
 
 
 def instrument_frontend(content, *, page=False, service_worker=False):
@@ -117,7 +118,7 @@ class BridgeServer(QuietHandlingMixin, ThreadingHTTPServer):
             raise AdapterError('Klipper bridge workers did not stop')
 
 
-def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_settings=None,printer_profile=None,control_token=None, host='127.0.0.1'):
+def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_settings=None,printer_profile=None,control_token=None, host='127.0.0.1', disguise=None, visitor_active=None, stock_print=None):
     if host not in ('127.0.0.1', '0.0.0.0'):
         raise ValueError('Invalid Klipper listener host')
     from core.runtime_settings import resolve_settings
@@ -180,7 +181,7 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
         def do_GET(self):
             self.connection_seen=True
             if self.path=='/websocket' and self.headers.get('Upgrade','').lower()=='websocket':
-                serve(self,environment,self.record,self.server.stopping);return
+                serve(self,environment,self.record,self.server.stopping,disguise,stock_print if frontend is not None else None);return
             self.forward(False)
         def do_POST(self): self.connection_seen=True;self.forward(True)
         def do_DELETE(self): self.connection_seen=True;self.forward(False)
@@ -206,6 +207,7 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
             self.record({'source':'klipper','event_type':'http.request','action':self.command,
                          'outcome':'observed','simulation':True,'metadata':metadata})
         def forward(self,post):
+            command_captured = False
             status=400;output=b'{"error":"unsupported request"}';content_type='application/json'
             route='other';path='';artifact=None;spooled=None;upload=None
             # Every upload attempt leaves a file.artifact record; rejected ones keep the reason.
@@ -214,7 +216,12 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                 url=urlsplit(self.path)
                 if url.scheme or url.netloc or url.fragment or len(self.path)>8192: raise ValueError()
                 path=url.path;query=parse_qs(url.query,keep_blank_values=True)
-                if path=='/honeyprint/interactions' and self.command=='POST':
+                if visitor_active and (
+                    post and (path in POST_ROUTES and path.startswith('/printer/') or path == '/server/files/upload')
+                    or self.command == 'DELETE' and path.startswith('/server/files/')
+                ):
+                    visitor_active()
+                if path=='/api/stats/collect' and self.command=='POST':
                     route=path
                     lengths = self.headers.get_all('Content-Length', [])
                     size = int(lengths[0]) if len(lengths) == 1 else 0
@@ -230,7 +237,7 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                         raise ValueError('Invalid browser observation') from error
                     self.record(event)
                     status=204;output=b''
-                elif path=='/honeyprint-interactions.js' and self.command=='GET' and frontend is not None:
+                elif path=='/assets/vendor-3f9c1a7e.js' and self.command=='GET' and frontend is not None:
                     route=path;status=200;content_type='text/javascript; charset=utf-8';output=SCRIPT
                 elif path=='/server/honeyprint/profile' and self.command=='GET':
                     route=path;status=200;output=json.dumps(printer_profile or {}).encode()
@@ -308,7 +315,7 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                                 if not isinstance(data,dict): raise ValueError()
                                 if path=='/printer/gcode/script':
                                     if set(data)!={'script'} or not isinstance(data['script'],str): raise ValueError()
-                                    command_events(data['script'],self.record)
+                                    command_captured = command_events(data['script'],self.record)
                                 if path=='/printer/print/start':
                                     filename=data.get('filename','')
                                     if not valid_gcode_name(filename.rsplit('/',1)[-1] if isinstance(filename,str) else None): raise ValueError()
@@ -318,7 +325,7 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                             # Moonraker also accepts the script in the URL: ?script=M104%20S200
                             scripts=query.get('script',[])
                             if len(scripts)!=1: raise ValueError()
-                            command_events(scripts[0],self.record)
+                            command_captured = command_events(scripts[0],self.record)
                         if path=='/printer/print/start' and url.query:
                             filename=query.get('filename',[''])[0]
                             if not valid_gcode_name(filename.rsplit('/',1)[-1]): raise ValueError()
@@ -346,7 +353,13 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                                 finally:
                                     pending.unlink(missing_ok=True)
                         else:
+                            wanted=None
+                            if disguise is not None and not post:
+                                native_query,wanted=disguise.http_request(path,query)
+                                if native_query is not None: target=path+'?'+native_query
                             status,content_type,output=request(environment,self.command,target,body,ctype)
+                            if disguise is not None and 200<=status<300 and 'json' in content_type:
+                                output=disguise.http_response(path,output,wanted)
                         if artifact:
                             if upload:
                                 artifact={**artifact, 'filename':upload[0], 'directory':upload[1], 'print':upload[2],
@@ -385,6 +398,8 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                     except Exception:
                         pass
                 metadata={'route':route,'status':status}
+                if command_captured and 200 <= status < 300:
+                    metadata['command_captured'] = True
                 agent=self.headers.get('User-Agent') if self.headers else None
                 if agent:
                     # The client's self-declared name: browser or scanner tool (nmap, nikto, sqlmap, ...).

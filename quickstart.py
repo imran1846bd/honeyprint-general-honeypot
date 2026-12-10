@@ -3,6 +3,7 @@ import argparse
 import errno
 from contextlib import closing
 import http.client
+from importlib.util import find_spec
 import json
 import math
 from core.runtime_settings import resolve_settings
@@ -19,26 +20,6 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent
-
-
-def last_sequence(database, timeout=5):
-    if not database.exists(): return 0
-    with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True, timeout=timeout)) as connection:
-        return connection.execute('SELECT COALESCE(MAX(sequence),0) FROM events').fetchone()[0]
-
-
-def runtime_ready(database, baseline, expected, timeout=5):
-    if not database.exists(): return False
-    try:
-        with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro', uri=True, timeout=timeout)) as connection:
-            rows=connection.execute('SELECT payload FROM events WHERE sequence>?', (baseline,)).fetchall()
-        observed=set()
-        for row in rows:
-            event=json.loads(row[0])
-            if event['event_type']=='framework.lifecycle' and event['action']=='start' and event['outcome']=='completed':
-                observed.add(event['instance_id'])
-        return expected <= observed
-    except (sqlite3.Error, ValueError, KeyError): return False
 
 
 def stop_children(children, timeout=60):
@@ -75,9 +56,10 @@ def main(argv=None):
     parser.add_argument('--klipper-source',type=Path)
     parser.add_argument('--attach-api-key-env')
     parser.add_argument('--no-bootstrap',action='store_true',help='Use already installed platform dependencies')
+    parser.add_argument('--preserve-evidence', action='store_true', help='Keep historical lifecycle rows in the evidence store')
     parser.add_argument('--duration',type=float,help='Stop all services after this many ready seconds')
     args=parser.parse_args(argv)
-    generated=None;selected=None;ssh_ready_directory=None;telnet_ready_directory=None;mqtt_ready_directory=None
+    generated=None;selected=None;ready_directory=None;ssh_ready_directory=None;telnet_ready_directory=None;mqtt_ready_directory=None
     settings=resolve_settings()
     try:
         if args.config is None:
@@ -150,8 +132,7 @@ def main(argv=None):
         child_env = os.environ.copy()
         if main_variant:
             child_env['HONEYPRINT_MAIN_API_KEY'] = secrets.token_hex(32)
-        expected={instance['id'] for instance in config['instances']}
-        if not expected:raise ValueError('No configured instances')
+        if not config['instances']:raise ValueError('No configured instances')
         if args.analyst_enabled and any(args.dashboard_port in instance['services'].values() for instance in config['instances']):
             raise ValueError('Dashboard port conflicts with a platform port')
         if ssh_enabled:
@@ -196,7 +177,8 @@ def main(argv=None):
             with socket.socket() as probe:
                 probe.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
                 probe.bind(('127.0.0.1',args.dashboard_port))
-        baseline=last_sequence(database, timeout=settings['sqlite_busy_timeout_seconds'])
+        ready_directory = tempfile.TemporaryDirectory(prefix='honeyprint-ready-')
+        ready_file = Path(ready_directory.name) / 'ready'
         command=[sys.executable,str(ROOT/'main.py'),'run',str(args.config.absolute()),'--runtime-dir',str(runtime)]
         if args.octoprint_python:command+=['--octoprint-python',str(args.octoprint_python.absolute())]
         if args.attach_api_key_env:command+=['--attach-api-key-env',args.attach_api_key_env]
@@ -207,12 +189,50 @@ def main(argv=None):
         if main_variant:
             command = [sys.executable, '-m', 'deployment.octoprint_main',
                        str(args.config), str(runtime)]
+        command += ['--local-ready-file', str(ready_file)]
         children.append(subprocess.Popen(command,cwd=ROOT,env=child_env,start_new_session=True))
         deadline=time.monotonic()+settings['startup_timeout_seconds']
-        while not runtime_ready(database,baseline,expected,timeout=settings['sqlite_busy_timeout_seconds']):
+        while not ready_file.exists():
             if stopping.wait(0.1):return 0
             if children[0].poll() is not None or time.monotonic()>deadline:
                 raise RuntimeError('Framework startup failed')
+        # Remove startup and shutdown rows left by older local launchers.
+        if not args.preserve_evidence:
+            with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=rw', uri=True,
+                                         timeout=settings['sqlite_busy_timeout_seconds'])) as connection:
+                with connection:
+                    connection.execute("DELETE FROM events WHERE json_extract(payload, '$.event_type') = 'framework.lifecycle'")
+        if settings['analysis_enabled']:
+            # Create the alert schema before the dashboard opens it; avoid a startup race.
+            from telemetry.analysis.alerts import AlertStore
+            with AlertStore(alerts, timeout=settings['sqlite_busy_timeout_seconds']): pass
+            children.append(subprocess.Popen([sys.executable,'-m','telemetry.analysis.service','--database',str(database),
+                '--alerts',str(alerts),'--watch','--interval',str(settings['analysis_interval_seconds']),
+                '--batch-size',str(settings['analysis_batch_size']),
+                '--sqlite-timeout',str(settings['sqlite_busy_timeout_seconds'])],cwd=ROOT,start_new_session=True))
+        if args.model_zip and args.analyst_enabled:
+            from telemetry.analysis.ml_service import open_store
+            with closing(open_store(alerts)):
+                pass
+        if args.analyst_enabled:
+            dashboard_command=[sys.executable,'-m','dashboard.server','--database',str(database),
+                '--port',str(args.dashboard_port),'--page-size',str(settings['dashboard_page_size']),
+                '--request-timeout',str(settings['dashboard_request_timeout_seconds']),
+                '--sqlite-timeout',str(settings['sqlite_busy_timeout_seconds'])]
+            if settings['analysis_enabled']: dashboard_command += ['--alerts',str(alerts)]
+            if args.model_zip: dashboard_command += ['--predictions',str(alerts)]
+            children.append(subprocess.Popen(dashboard_command,cwd=ROOT,start_new_session=True))
+            deadline=time.monotonic()+settings['dashboard_startup_timeout_seconds']
+            while True:
+                if stopping.wait(0.1):return 0
+                if any(p.poll() is not None for p in children):raise RuntimeError('A local service stopped unexpectedly')
+                connection=http.client.HTTPConnection('127.0.0.1',args.dashboard_port,timeout=settings['dashboard_request_timeout_seconds'])
+                try:
+                    connection.request('GET','/health');response=connection.getresponse()
+                    if response.status==200 and json.loads(response.read(4096)) == {'ready': True}:break
+                except (OSError,ValueError,http.client.HTTPException):pass
+                finally:connection.close()
+                if time.monotonic()>deadline:raise RuntimeError('Dashboard startup failed')
         if ssh_enabled:
             instance=config['instances'][0]
             control_args=(['--control-port',str(instance['services']['web_port']),
@@ -229,7 +249,7 @@ def main(argv=None):
                 '--instance-id',instance['id'],'--platform',instance['platform'],
                 '--host-key',str(runtime/'ssh_host_key'),'--ready-file',str(ssh_ready),*control_args]
             children.append(subprocess.Popen(ssh_command,cwd=ROOT,env=ssh_env,start_new_session=True))
-            deadline=time.monotonic()+10
+            deadline=time.monotonic()+settings['startup_timeout_seconds']
             while not ssh_ready.exists():
                 if stopping.wait(0.1):return 0
                 if any(p.poll() is not None for p in children) or time.monotonic()>deadline:
@@ -250,7 +270,7 @@ def main(argv=None):
                 '--instance-id',instance['id'],'--platform',instance['platform'],
                 '--ready-file',str(telnet_ready),*control_args]
             children.append(subprocess.Popen(telnet_command,cwd=ROOT,env=telnet_env,start_new_session=True))
-            deadline=time.monotonic()+10
+            deadline=time.monotonic()+settings['startup_timeout_seconds']
             while not telnet_ready.exists():
                 if stopping.wait(0.1):return 0
                 if any(p.poll() is not None for p in children) or time.monotonic()>deadline:
@@ -271,58 +291,24 @@ def main(argv=None):
                 '--instance-id',instance['id'],'--platform',instance['platform'],
                 '--ready-file',str(mqtt_ready),*control_args]
             children.append(subprocess.Popen(mqtt_command,cwd=ROOT,env=mqtt_env,start_new_session=True))
-            deadline=time.monotonic()+10
+            deadline=time.monotonic()+settings['startup_timeout_seconds']
             while not mqtt_ready.exists():
                 if stopping.wait(0.1):return 0
                 if any(p.poll() is not None for p in children) or time.monotonic()>deadline:
                     raise RuntimeError('MQTT service startup failed')
-        if settings['analysis_enabled']:
-            # Create the alert schema before the dashboard opens it; avoid a startup race.
-            from telemetry.analysis.alerts import AlertStore
-            with AlertStore(alerts, timeout=settings['sqlite_busy_timeout_seconds']): pass
-            children.append(subprocess.Popen([sys.executable,'-m','telemetry.analysis.service','--database',str(database),
-                '--alerts',str(alerts),'--watch','--interval',str(settings['analysis_interval_seconds']),
-                '--batch-size',str(settings['analysis_batch_size']),
-                '--sqlite-timeout',str(settings['sqlite_busy_timeout_seconds'])],cwd=ROOT,start_new_session=True))
         if args.model_zip:
-            try:
-                import catboost, joblib, pandas
-            except ImportError:
+            if any(find_spec(name) is None for name in ('catboost', 'joblib', 'pandas')):
                 print('Installing pinned optional ML dependencies',flush=True)
                 subprocess.run([sys.executable,'-m','pip','install','-r',str(ROOT/'requirements-ml.txt')],check=True)
-            from telemetry.analysis.ml_service import load_model, open_store
-            _, _, model_id = load_model(args.model_zip)
-            with closing(open_store(alerts)) as prediction_store:
-                with prediction_store:
-                    prediction_store.execute('DELETE FROM ml_predictions WHERE model_id != ?', (model_id,))
-            children.append(subprocess.Popen([sys.executable,'-m','telemetry.analysis.ml_service',
-                '--database',str(database),'--predictions',str(alerts),
-                '--model-zip',str(args.model_zip)],cwd=ROOT,start_new_session=True))
-        if args.analyst_enabled:
-            dashboard_command=[sys.executable,'-m','dashboard.server','--database',str(database),
-                '--port',str(args.dashboard_port),'--page-size',str(settings['dashboard_page_size']),
-                '--request-timeout',str(settings['dashboard_request_timeout_seconds']),
-                '--sqlite-timeout',str(settings['sqlite_busy_timeout_seconds'])]
-            if settings['analysis_enabled']: dashboard_command += ['--alerts',str(alerts)]
-            if args.model_zip: dashboard_command += ['--predictions',str(alerts)]
-            children.append(subprocess.Popen(dashboard_command,cwd=ROOT,start_new_session=True))
-            deadline=time.monotonic()+settings['dashboard_startup_timeout_seconds']
-            while True:
-                if stopping.wait(0.1):return 0
-                if any(p.poll() is not None for p in children):raise RuntimeError('A local service stopped unexpectedly')
-                connection=http.client.HTTPConnection('127.0.0.1',args.dashboard_port,timeout=settings['dashboard_request_timeout_seconds'])
-                try:
-                    connection.request('GET','/health');response=connection.getresponse()
-                    if response.status==200 and json.loads(response.read(4096)) == {'ready': True}:break
-                except (OSError,ValueError,http.client.HTTPException):pass
-                finally:connection.close()
-                if time.monotonic()>deadline:raise RuntimeError('Dashboard startup failed')
+            print('Loading advisory ML in the background', flush=True)
+            children.append(subprocess.Popen([sys.executable,'-m','telemetry.analysis.ml_service','--database',str(database),
+                '--predictions',str(alerts),'--model-zip',str(args.model_zip)],cwd=ROOT,start_new_session=True))
         links=', '.join(f'http://127.0.0.1:{i["services"]["web_port"]}' for i in config['instances'])
         print(f'Local services ready. Honeypot: {links}. Logs: {database}. Ctrl-C stops all services.',flush=True)
         if settings['analysis_enabled']:print(f'Analysis findings: {alerts}',flush=True)
         if ssh_enabled:print(f'SSH decoy: ssh -p {ssh_port} {selected["ssh_username"]}@127.0.0.1',flush=True)
         if telnet_enabled:print(f'Telnet decoy: telnet 127.0.0.1 {telnet_port}',flush=True)
-        if mqtt_enabled:print(f'MQTT decoy: 127.0.0.1:{mqtt_port}, topic honeyprint/{instance["id"]}/#',flush=True)
+        if mqtt_enabled:print(f'MQTT decoy: 127.0.0.1:{mqtt_port}, topic printer/{instance["id"]}/#',flush=True)
         if args.analyst_enabled:print(f'Analyst dashboard: http://127.0.0.1:{args.dashboard_port} (port {args.dashboard_port})',flush=True)
         if args.model_zip:print('Advisory ML classification enabled; low-confidence and candidate results require review.',flush=True)
         started=time.monotonic()
@@ -332,6 +318,8 @@ def main(argv=None):
             if args.duration is not None and time.monotonic()-started>=args.duration:break
         return 0
     except (OSError,ValueError,RuntimeError,sqlite3.Error,KeyError,ModuleNotFoundError,subprocess.SubprocessError) as error:
+        if stopping.is_set():
+            return 0
         if isinstance(error, OSError) and error.errno == errno.EADDRINUSE:
             print(f'Local startup failed: dashboard port {args.dashboard_port} is already in use. Stop the existing run with main.py stop --runtime-dir followed by your selected runtime directory, or change HONEYPRINT_DASHBOARD_PORT in .env.',file=sys.stderr)
         else:
@@ -339,6 +327,7 @@ def main(argv=None):
         return 1
     finally:
         stop_children(children, timeout=settings['shutdown_timeout_seconds'])
+        if ready_directory:ready_directory.cleanup()
         if ssh_ready_directory:ssh_ready_directory.cleanup()
         if telnet_ready_directory:telnet_ready_directory.cleanup()
         if mqtt_ready_directory:mqtt_ready_directory.cleanup()

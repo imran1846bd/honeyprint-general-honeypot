@@ -34,6 +34,8 @@ If the original terminal is unavailable, use:
 
 Optional local consoles are off by default. Enable the relevant `HONEYPRINT_*_ENABLED` setting in `.env`. Default ports are SSH `2223`, Telnet `2323`, and MQTT `1884`. See [console commands](commands.md).
 
+Managed Klipper and OctoPrint start bundled G-code jobs during idle periods. Set `HONEYPRINT_ACTIVITY_ENABLED=false` in `.env` if you need an idle simulator.
+
 ## Architecture and evidence
 
 ![HoneyPrint general framework architecture](docs/images/generalized-architecture.png)
@@ -49,6 +51,12 @@ To list the evidence databases from the project directory, run
 `ls -lh .honeyprint/quickstart/*.sqlite3`. On macOS, run
 `open .honeyprint/quickstart` to open that directory in Finder.
 If you set `HONEYPRINT_RUNTIME_DIR`, use that path instead.
+
+The dashboard records the source address on supported interactions. To add country estimates, download the DB-IP Lite database and restart the local dashboard.
+
+```bash
+./.venv/bin/python -m dashboard.geoip_update --runtime-dir .honeyprint/quickstart
+```
 
 ## Packet capture
 

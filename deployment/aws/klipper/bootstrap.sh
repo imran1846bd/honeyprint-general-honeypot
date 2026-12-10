@@ -121,7 +121,9 @@ systemctl daemon-reload
 release=$(mktemp -d "$base/releases/release-XXXXXXXX")
 chmod 0755 "$release"
 git -c "safe.directory=$repo" ls-files --cached --others --exclude-standard -z |
-    sort -zu | tar --null -T - --no-recursion -cf - |
+    sort -zu | while IFS= read -r -d '' path; do
+        if [[ -e $path || -L $path ]]; then printf '%s\0' "$path"; fi
+    done | tar --null -T - --no-recursion -cf - |
     tar --no-same-owner --no-same-permissions -xf - -C "$release"
 install -d -m 0755 "$release/.honeyprint"
 install -d -o hp-klipper -g hp-interactions -m 0700 "$release/.honeyprint/launch"

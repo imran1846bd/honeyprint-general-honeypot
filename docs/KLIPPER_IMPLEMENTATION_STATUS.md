@@ -4,6 +4,8 @@ The repository now includes the single-instance bootstrap, alternate capture fil
 
 ## What was checked locally
 
+- Docker-backed Klipper completed a stock print with AVR heater watchdog protection enabled. The printer recovered from both an emergency stop and a manual firmware restart. A WebSocket batch returned live printer status and paged job history.
+- The dashboard authorization test verifies source IP and country lookup on console commands using the session's recorded peer. The DB-IP Lite download and offline lookup were also exercised locally.
 - Seven Ubuntu 24.04 tests cover deployment identity, missing mount handling, pressure thresholds, external browser host configuration, daily rotation with restart recovery, actual PCAP merge and validation, archive integrity, mocked S3 retry and deduplication, protected dashboard access, credential persistence, CSRF and session expiry.
 - An isolated two-container Ubuntu test captured actual HTTP on 8080, identifiable test traffic on 22 and 1883, and an RST after stopping the HTTP listener. Its PCAP excluded port 8090. Additional checks compiled the broad filter, verified kernel nftables restrictions for the workload UID, and captured a valid empty PCAP as an unprivileged user with only CAP_NET_RAW.
 - ShellCheck passed for the deployment and test scripts. Ubuntu systemd verified the unit definitions and calendar expressions. This was static unit validation, not an EC2 systemd boot.

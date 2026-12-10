@@ -18,7 +18,10 @@ def replace_once(path, before, after):
 root = Path('/opt/klipper/klippy/extras')
 replace_once(
     root / 'heaters.py',
-    '        pwm_time = read_time + self.pwm_delay\n',
+    '''        pwm_time = read_time + self.pwm_delay
+        self.next_pwm_time = (pwm_time + MAX_HEAT_TIME
+                              - (3. * self.pwm_delay + 0.001))
+''',
     '''        # The AVR's clock can catch up after a host scheduling delay.
         # Schedule from the live MCU clock if the ADC sample is already old.
         mcu = self.mcu_pwm.get_mcu()
@@ -26,6 +29,10 @@ replace_once(
         # Leave enough lead time for serial dispatch and Docker jitter.
         pwm_time = max(read_time + self.pwm_delay,
                        mcu.estimated_print_time(now) + .75)
+        # Refresh from the ADC sample's clock. Using the future output time
+        # here spends part of the MCU's watchdog window on the added lead time.
+        self.next_pwm_time = (read_time + MAX_HEAT_TIME
+                              - (3. * self.pwm_delay + 0.001))
 ''',
 )
 replace_once(

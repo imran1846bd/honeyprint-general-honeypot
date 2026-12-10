@@ -374,7 +374,7 @@ def start_selected(sim, selected):
     if sim.print_job.current_job.state.value in {"printing", "paused"}:
         return web.json_response({"error": "Finish or cancel the current print first"}, status=409)
     if selected.name.lower().endswith(".bgcode") or b"\0" in selected.payload():
-        return web.json_response({"error": "The simulator prints text G-code. This file is available for download."},
+        return web.json_response({"error": "Only text G-code files can be printed. This file is available for download."},
                                  status=422)
     if not sim.start_print_file(selected.name, selected.content):
         return web.json_response({"error": "The selected file contains no printable G-code"}, status=422)
