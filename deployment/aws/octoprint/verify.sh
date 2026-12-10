@@ -74,9 +74,13 @@ def ready():
         finally:
             connection.close()
 
-    return (get('/api/version').get('server')
-            and get('/api/connection')['current']['port'] == 'VIRTUAL'
-            and get('/api/printer')['state']['flags']['operational'])
+    version = get('/api/version')
+    connection = get('/api/connection')['current']
+    flags = get('/api/printer')['state']['flags']
+    # Stock activity can start printing before deployment verification runs.
+    connected = any(flags.get(name, False) for name in ('operational', 'printing', 'paused'))
+    return (version.get('server') and connection['port'] == 'VIRTUAL'
+            and connected and not flags.get('error') and not flags.get('closedOrError'))
 
 deadline = monotonic() + 90
 while monotonic() < deadline:
