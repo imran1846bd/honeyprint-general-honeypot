@@ -111,7 +111,8 @@ curl --noproxy '*' --max-time 5 --insecure --pinnedpubkey "sha256//$pin" -fsS -o
 systemctl is-active --quiet octoprint-https.service
 [[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/api/events) == 401 ]]
 [[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/) == 303 ]]
-[[ $(ss -ltnH '( sport = :8090 )' | awk '{print $4}') == 127.0.0.1:8090 ]]
+dashboard_bind=$(.venv/bin/python -c 'from deployment.aws.octoprint.common import dashboard_public_ip; print("0.0.0.0:8090" if dashboard_public_ip() else "127.0.0.1:8090")')
+[[ $(ss -ltnH '( sport = :8090 )' | awk '{print $4}') == "$dashboard_bind" ]]
 [[ $(ss -ltnH '( sport = :8081 )' | awk '{print $4}') == 127.0.0.1:8081 ]]
 .venv/bin/python - <<'PY'
 import http.client

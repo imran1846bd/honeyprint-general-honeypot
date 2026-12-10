@@ -626,7 +626,7 @@ def model_label(predictions, timeout=5):
 
 
 def create_server(database: Path, *, alerts: Path | None = None, predictions: Path | None = None,
-                  port=8090, page_size=100, request_timeout=2, sqlite_timeout=5, access=None):
+                  port=8090, page_size=100, request_timeout=2, sqlite_timeout=5, access=None, host="127.0.0.1"):
     from core.runtime_settings import resolve_settings
     resolve_settings({'dashboard_page_size': page_size, 'dashboard_request_timeout_seconds': request_timeout,
                       'sqlite_busy_timeout_seconds': sqlite_timeout})
@@ -877,7 +877,7 @@ def create_server(database: Path, *, alerts: Path | None = None, predictions: Pa
             except (ValueError, UnicodeError): self.respond(403, {'error': 'clear request rejected'})
             except (OSError, sqlite3.Error): self.respond(503, {'error': 'log storage unavailable'})
     # Threaded: a scanner holding a connection open must not freeze the dashboard.
-    return QuietThreadingHTTPServer(('127.0.0.1', port), Handler)
+    return QuietThreadingHTTPServer((host, port), Handler)
 
 
 def main(argv=None):

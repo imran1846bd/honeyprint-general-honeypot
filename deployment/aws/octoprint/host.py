@@ -12,7 +12,7 @@ import tempfile
 from urllib.request import build_opener, ProxyHandler, Request
 
 from deployment.aws.octoprint.common import (CONFIG, DECOY_LISTEN_PORTS, DECOY_PORTS, MOUNT, ROOT, atomic_json, capture_filter, config,
-    external_interface, initialize, lock, output, read_json, require_mount, run, validate)
+    dashboard_public_ip, external_interface, initialize, lock, output, read_json, require_mount, run, validate)
 
 
 def metadata(path):
@@ -231,6 +231,8 @@ def firewall():
     if telnet and output('ss', '-ltnH', '( sport = :23 )'):
         raise RuntimeError('TCP 23 already serves another process')
     allowed = [80, 443, 8080, *(DECOY_PORTS[name] for name in sorted(enabled))]
+    if dashboard_public_ip():
+        allowed.append(8090)
     forbidden = sorted(({8081, 8082, 8090, 7125, 8883, *DECOY_PORTS.values()} - set(allowed))
                        | {DECOY_LISTEN_PORTS['telnet']})
     ports = lambda values: '{ ' + ', '.join(map(str, values)) + ' }'

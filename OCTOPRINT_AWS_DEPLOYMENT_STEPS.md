@@ -74,3 +74,20 @@ sudo bash deployment/aws/octoprint/update-geoip.sh
 - Use `sudo bash deployment/aws/octoprint/reset-admin.sh` to recover the dashboard password. Use `sudo bash deployment/aws/octoprint/archive-now.sh` to run finalization and `sudo bash deployment/aws/octoprint/retry-upload.sh` for a configured S3 backup.
 
 Commission the capture with a controlled request from outside EC2 and check counters and the resulting PCAP on the chosen ENI. Confirm instance sizing, systemd recovery, and optional S3 access in AWS.
+
+## Direct dashboard access on TCP 8090
+
+To use the printer at PUBLIC_IP:8080 and the authenticated dashboard at PUBLIC_IP:8090, write the instance public IPv4 address into `/etc/honeyprint-octoprint/dashboard-public-ip`. This enables the dashboard listener on all IPv4 interfaces and permits the port through the deployment firewall. Dashboard authentication and CSRF checks stay enabled. Add Security Group ingress TCP 8090 from your workstation's public IP (/32). HTTP carries dashboard credentials without encryption, so use a trusted network or the private tunnel for sensitive evidence.
+
+After upgrading the deployment, enable direct access with the following commands, replacing PUBLIC_IP with the instance address.
+
+```bash
+printf '%s\n' PUBLIC_IP | sudo tee /etc/honeyprint-octoprint/dashboard-public-ip >/dev/null
+sudo chmod 0644 /etc/honeyprint-octoprint/dashboard-public-ip
+cd /opt/honeyprint-octoprint/current
+sudo .venv/bin/python -m deployment.aws.octoprint.host firewall
+sudo systemctl restart octoprint-monitor.service
+sudo bash deployment/aws/octoprint/verify.sh
+```
+
+If the public IP changes, update that file and restart the monitor. Remove the file, reapply the firewall, and restart the monitor to restore loopback access.
