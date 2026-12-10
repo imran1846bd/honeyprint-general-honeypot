@@ -78,6 +78,7 @@ class PrinterSimulator:
         self._print_command_executor: Callable[[str], Awaitable[str]] | None = None
         self._event_callback: Callable[[str, dict[str, Any]], None] | None = None
         self._print_line_budget = 0.0
+        self._automatic_print = False
         self._print_lines_per_second = 0.0
 
         # Printer state flags
@@ -138,10 +139,12 @@ class PrinterSimulator:
         self._event_callback = callback
 
     def _emit(self, event_type: str, data: dict[str, Any]) -> None:
+        if self._automatic_print and event_type in ("print_started", "print_line", "print_completed"):
+            return
         if self._event_callback:
             self._event_callback(event_type, data)
 
-    def start_print_file(self, filename: str, gcode_content: str) -> bool:
+    def start_print_file(self, filename: str, gcode_content: str, *, automatic=False) -> bool:
         """Start a print, using firmware execution when available."""
         execute_with_firmware = self._print_command_executor is not None
         started = self.print_job.start_print(
@@ -152,6 +155,7 @@ class PrinterSimulator:
         if not started:
             return False
 
+        self._automatic_print = automatic
         job = self.print_job.current_job
         # Give the first tick enough budget to execute startup commands quickly.
         self._print_line_budget = min(10.0, float(job.total_lines))
@@ -218,7 +222,8 @@ class PrinterSimulator:
                 "response": response,
                 "source": "print_file",
             })
-            logger.debug("Print G-code executed: %s -> %s", line, response)
+            if not self._automatic_print:
+                logger.debug("Print G-code executed: %s -> %s", line, response)
             if self.print_job.current_job.state.value != "printing":
                 break
 

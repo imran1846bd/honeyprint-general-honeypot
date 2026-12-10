@@ -142,7 +142,7 @@ def publish_status(root, data):
     atomic_json(root / 'state' / 'collector.json', data)
 
 
-def collect(root, cfg, identity, interface, bpf, stop, *, command=None, ready=None):
+def collect(root, cfg, identity, interface, bpf, stop):
     start = date.fromisoformat(identity['start_date'])
     capture_cfg = cfg['capture']
     session = uuid.uuid4().hex
@@ -150,8 +150,6 @@ def collect(root, cfg, identity, interface, bpf, stop, *, command=None, ready=No
     args = ['stdbuf', '-o0', 'tcpdump', '-Z', 'hp-capture', '-i', interface, '-p', '-nn',
             '-s', str(capture_cfg['snaplen']), '-B', str(capture_cfg['buffer_kib']),
             '-U', '-w', '-', bpf]
-    if command is not None:
-        args = command
     state = {'session': session, 'collector_pid': os.getpid(), 'started_at': timestamp(), 'interface': interface,
              'mode': capture_cfg['mode'], 'filter': bpf, 'ports': capture_cfg['monitored_ports'],
              'tcpdump_version': output('tcpdump', '--version').splitlines()[0],
@@ -209,24 +207,16 @@ def collect(root, cfg, identity, interface, bpf, stop, *, command=None, ready=No
                             line = raw.decode(errors='replace').strip()
                             for count, label in STAT.findall(line):
                                 state['packets_' + label.replace(' ', '_')] = int(count)
-                            if ready is not None and line.startswith('tcpdump: listening on '):
-                                state.update(status='running', ready_at=timestamp())
-                                heartbeat = 0
-                                ready.set()
                             if line:
                                 logging.info('tcpdump: %s', line[:800])
                 splitter.rotate(wall)
                 if monotonic >= heartbeat:
                     publish()
-                    if command is None and proc.poll() is None and deadline is None and state['status'] == 'running':
+                    if proc.poll() is None and deadline is None and state['status'] == 'running':
                         with suppress(ProcessLookupError):
                             proc.send_signal(signal.SIGUSR1)
                     heartbeat = monotonic + HEARTBEAT_SECONDS
-        status = proc.wait(timeout=10)
-        if command is not None and stop.is_set() and status in (0, -signal.SIGHUP, -signal.SIGINT, 129, 130):
-            reason = 'requested_stop'
-            status = 0
-        if status != 0 or reason == 'capture_failure' or splitter.frame:
+        if proc.wait(timeout=10) != 0 or reason == 'capture_failure' or splitter.frame:
             raise RuntimeError(f'tcpdump ended unexpectedly (status {proc.returncode}; '
                                f'{len(splitter.frame)} pending stream bytes)')
         return reason

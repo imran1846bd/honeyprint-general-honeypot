@@ -92,15 +92,8 @@ class PrintJobSimulation:
         if not gcode_lines:
             return False
 
-        # Estimate layers from Z moves and ;LAYER markers
-        total_layers = 0
-        for line in lines:
-            stripped = line.strip()
-            if (";LAYER:" in stripped.upper() or
-                    ";LAYER_CHANGE" in stripped.upper()):
-                total_layers += 1
-            elif stripped.startswith("G1") and " Z" in stripped:
-                total_layers += 1
+        layer_marks = sum(line.lstrip().upper().startswith((";LAYER:", ";LAYER_CHANGE")) for line in lines)
+        total_layers = layer_marks or sum(line.startswith("G1") and " Z" in line for line in gcode_lines)
 
         # Estimate filament from E values
         total_filament = 0.0
