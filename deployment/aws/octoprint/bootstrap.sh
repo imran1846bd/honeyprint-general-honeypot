@@ -76,8 +76,8 @@ chmod 0644 "$data/deployment.json"
 # stays on EBS and is never copied into the release.
 release=$(mktemp -d "$base/releases/release-XXXXXXXX")
 chmod 0755 "$release"
-# The package manifest contains only reviewed source files.
-tar --verbatim-files-from --no-recursion -cf - -T "$repo/EC2-SOURCE-FILES" |
+# Build the release from committed files in the selected Git checkout.
+git -c "safe.directory=$repo" archive --format=tar HEAD |
     tar --no-same-owner --no-same-permissions -xf - -C "$release"
 install -d -m 0755 "$release/.honeyprint"
 install -d -o hp-octoprint -g hp-interactions -m 0700 "$release/.honeyprint/launch"
