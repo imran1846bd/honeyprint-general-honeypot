@@ -1,5 +1,7 @@
 """Validate and prepare an EC2 evidence volume, and validate an installed deployment."""
 import json
+import ipaddress
+import grp
 import os
 from pathlib import Path
 import platform
@@ -9,19 +11,56 @@ import subprocess
 import tempfile
 from urllib.request import build_opener, ProxyHandler, Request
 
-from deployment.aws.klipper.common import (CONFIG, MOUNT, ROOT, atomic_json, capture_filter, config,
+from deployment.aws.klipper.common import (CONFIG, DECOY_LISTEN_PORTS, DECOY_PORTS, MOUNT, ROOT, atomic_json, capture_filter, config,
     external_interface, initialize, lock, output, read_json, require_mount, run, validate)
 
 
-def instance_metadata():
+def metadata(path):
     opener = build_opener(ProxyHandler({}))
     endpoint = 'http://169.254.169.254'
     token = opener.open(Request(endpoint + '/latest/api/token', method='PUT',
                         headers={'X-aws-ec2-metadata-token-ttl-seconds': '60'}), timeout=2).read().decode()
     headers = {'X-aws-ec2-metadata-token': token}
-    document = opener.open(Request(endpoint + '/latest/dynamic/instance-identity/document',
-                           headers=headers), timeout=2)
-    return json.load(document)
+    with opener.open(Request(endpoint + '/latest/' + path, headers=headers), timeout=2) as response:
+        return response.read(65536)
+
+
+def instance_metadata():
+    return json.loads(metadata('dynamic/instance-identity/document'))
+
+
+def prepare_https(directory=Path('/etc/honeyprint-klipper/tls'), *, public_ip=None):
+    if directory.is_symlink():
+        raise RuntimeError('TLS directory must not be a symlink')
+    directory.mkdir(mode=0o750, parents=True, exist_ok=True)
+    group = grp.getgrnam('hp-https').gr_gid
+    os.chown(directory, 0, group)
+    os.chmod(directory, 0o750)
+    cert, key = directory / 'server.crt', directory / 'server.key'
+    if cert.is_symlink() or key.is_symlink() or cert.exists() != key.exists():
+        raise RuntimeError('Install both TLS files as regular files before running bootstrap')
+    if not cert.exists():
+        address = ipaddress.IPv4Address(public_ip or metadata('meta-data/public-ipv4').decode().strip())
+        with tempfile.TemporaryDirectory(dir=directory, prefix='.new-') as temp:
+            pending_cert, pending_key = Path(temp) / 'cert.pem', Path(temp) / 'key.pem'
+            run('openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '365',
+                '-subj', f'/CN={address}', '-addext', f'subjectAltName=IP:{address},IP:127.0.0.1',
+                '-keyout', str(pending_key), '-out', str(pending_cert), timeout=30,
+                stderr=subprocess.DEVNULL)
+            for pending, target, mode in ((pending_key, key, 0o640), (pending_cert, cert, 0o644)):
+                os.chown(pending, 0, group)
+                os.chmod(pending, mode)
+                os.link(pending, target)
+        print('Created a self-signed HTTPS certificate for the EC2 public IP.')
+    for path, mode in ((cert, 0o644), (key, 0o640)):
+        if not path.is_file():
+            raise RuntimeError('Expected regular HTTPS certificate and key files')
+        os.chown(path, 0, group)
+        os.chmod(path, mode)
+    run('openssl', 'x509', '-in', str(cert), '-checkend', '0', '-noout', stdout=subprocess.DEVNULL)
+    if output('openssl', 'x509', '-in', str(cert), '-pubkey', '-noout') != output(
+            'openssl', 'pkey', '-in', str(key), '-pubout'):
+        raise RuntimeError('HTTPS certificate does not match its private key')
 
 
 def lsblk(path):
@@ -145,6 +184,14 @@ def read_config_args(args):
     if args.file is None and not path.exists():
         path = Path(__file__).with_name('config.example.json')
     cfg = config(path)
+    for port in (80, 443):
+        if port not in cfg['capture']['monitored_ports']:
+            cfg['capture']['monitored_ports'].append(port)
+    if args.enable_decoys:
+        for service, port in DECOY_PORTS.items():
+            cfg['decoys'][service] = True
+            if port not in cfg['capture']['monitored_ports']:
+                cfg['capture']['monitored_ports'].append(port)
     if args.no_s3:
         cfg['s3']['bucket'] = ''
     if args.s3_bucket:
@@ -178,25 +225,39 @@ def firewall():
     cfg = config()
     interface = external_interface(cfg['capture']['interface'])
     uid = pwd.getpwnam('hp-klipper').pw_uid
-    if cfg['decoys']['ssh']:
-        for unit in ('ssh.service', 'ssh.socket'):
-            result = subprocess.run(['systemctl', 'is-enabled', unit], text=True, capture_output=True, timeout=5)
-            if result.stdout.strip() != 'masked':
-                raise RuntimeError('Mask stock OpenSSH service and socket before enabling the port 22 decoy')
-        listeners = output('ss', '-ltnpH', '( sport = :22 )')
-        for pid in re.findall(r'pid=(\d+)', listeners):
-            if Path(f'/proc/{pid}').stat().st_uid != uid:
-                raise RuntimeError('An existing non-decoy process is listening on port 22')
-        if listeners and 'pid=' not in listeners:
-            raise RuntimeError('Cannot verify the existing port 22 listener')
-    allowed = [8080] + ([22] if cfg['decoys']['ssh'] else []) + ([1883] if cfg['decoys']['mqtt'] else [])
-    forbidden = sorted({22, 1883, 8883, 7125, 8090} - set(allowed))
+    https_uid = pwd.getpwnam('hp-https').pw_uid
+    enabled = {name for name, on in cfg['decoys'].items() if on}
+    redirects = {80: 8080}
+    if 'telnet' in enabled:
+        redirects[DECOY_PORTS['telnet']] = DECOY_LISTEN_PORTS['telnet']
+    for port in redirects:
+        if output('ss', '-ltnH', f'( sport = :{port} )'):
+            raise RuntimeError(f'TCP {port} already serves another process.')
+    allowed = [80, 443, 8080, *(DECOY_PORTS[name] for name in sorted(enabled))]
+    forbidden = sorted(({8883, 7125, 8090, *DECOY_PORTS.values()} - set(allowed))
+                       | {DECOY_LISTEN_PORTS['telnet']})
     ports = lambda values: '{ ' + ', '.join(map(str, values)) + ' }'
+    forward = '\n'.join(f'        iifname "{interface}" ip protocol tcp tcp dport {port} counter redirect to :{backend}'
+                       for port, backend in redirects.items())
+    loopback = '\n'.join(f'        ip daddr 127.0.0.1 tcp dport {port} counter redirect to :{backend}'
+                        for port, backend in redirects.items())
+    redirected_decoys = '\n'.join(
+        f'        iifname "{interface}" ip protocol tcp tcp dport {backend} ct original proto-dst {port} counter accept'
+        for port, backend in redirects.items() if port == DECOY_PORTS['telnet'])
     policy = f"""
 delete table inet honeyprint_klipper
 table inet honeyprint_klipper {{
+    chain redirect_ingress {{
+        type nat hook prerouting priority -100; policy accept;
+{forward}
+    }}
+    chain redirect_loopback {{
+        type nat hook output priority -100; policy accept;
+{loopback}
+    }}
     chain input {{
         type filter hook input priority -10; policy accept;
+{redirected_decoys}
         iifname != "lo" tcp dport {ports(forbidden)} counter drop
         iifname != "lo" iifname != "{interface}" tcp dport {ports(allowed)} counter drop
     }}
@@ -205,6 +266,9 @@ table inet honeyprint_klipper {{
         meta skuid {uid} ct state established,related accept
         meta skuid {uid} oifname "lo" tcp dport 8080 accept
         meta skuid {uid} counter reject
+        meta skuid {https_uid} ct state established,related accept
+        meta skuid {https_uid} oifname "lo" ip daddr 127.0.0.1 tcp dport 8080 accept
+        meta skuid {https_uid} counter reject
     }}
 }}
 """
@@ -228,7 +292,9 @@ def main():
         bucket.add_argument('--s3-bucket')
         bucket.add_argument('--no-s3', action='store_true')
         setup.add_argument('--region')
+        setup.add_argument('--enable-decoys', action='store_true')
     sub.add_parser('firewall')
+    sub.add_parser('prepare-https')
     sub.add_parser('mount')
     args = parser.parse_args()
     if os.geteuid():
@@ -239,10 +305,12 @@ def main():
         elif args.action == 'preflight':
             preflight()
         elif args.action == 'check-config':
-            read_config_args(args)
+            print('s3' if read_config_args(args)['s3']['bucket'] else 'local')
         elif args.action == 'configure':
             require_mount()
             save_config(args)
+        elif args.action == 'prepare-https':
+            prepare_https()
         elif args.action == 'firewall':
             require_mount()
             firewall()

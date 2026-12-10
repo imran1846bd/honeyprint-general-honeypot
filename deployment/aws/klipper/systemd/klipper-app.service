@@ -1,7 +1,7 @@
 [Unit]
 Description=HoneyPrint Klipper, Mainsail and virtual AVR printer
 Requires=klipper-guard.service
-Wants=klipper-capture.service
+Wants=klipper-capture.service klipper-https.service
 After=klipper-guard.service klipper-capture.service
 RequiresMountsFor=/data/honeyprint
 BindsTo=data-honeyprint.mount

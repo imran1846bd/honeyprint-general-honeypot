@@ -7,13 +7,13 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
 cd "$repo"
 [[ $EUID == 0 ]] || { echo 'Run bootstrap with sudo.' >&2; exit 1; }
 [[ $# != 1 || $1 != --help ]] || {
-    echo 'Usage: sudo bash deployment/aws/klipper/bootstrap.sh [--s3-bucket NAME | --no-s3] [--region REGION] [--file /path/to/config.json]'
+    echo 'Usage: sudo bash deployment/aws/klipper/bootstrap.sh [--s3-bucket NAME | --no-s3] [--region REGION] [--file /path/to/config.json] [--enable-decoys]'
     exit 0
 }
 exec 9>/run/lock/honeyprint-bootstrap.lock
 flock -n 9 || { echo 'Another Klipper bootstrap is running.' >&2; exit 1; }
 python3 -m deployment.aws.klipper.host preflight
-python3 -m deployment.aws.klipper.host check-config "$@"
+backup_mode=$(python3 -m deployment.aws.klipper.host check-config "$@")
 
 base=/opt/honeyprint-klipper
 settings=/etc/honeyprint-klipper
@@ -31,6 +31,12 @@ apt-get update
 # Avoid enabling TShark capture for general users.
 printf 'wireshark-common wireshark-common/install-setuid boolean false\n' | debconf-set-selections
 apt-get install -y --no-install-recommends     ca-certificates curl git gnupg iproute2 nftables python3 python3-venv tcpdump tshark     unzip uidmap dbus-user-session slirp4netns fuse-overlayfs openssl util-linux
+
+# Install nginx without starting its distribution default site on port 80.
+if [[ ! -x /usr/sbin/nginx ]]; then
+    systemctl mask nginx.service
+    apt-get install -y --no-install-recommends nginx
+fi
 
 # Use the official Docker packages. Refuse a conflicting existing installation
 # so a dedicated EC2 bootstrap never uninstalls someone else's engine.
@@ -55,19 +61,21 @@ APT
     apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras
 fi
 docker compose version
-if ! aws --version 2>&1 | grep -q '^aws-cli/2\.'; then
-    curl --proto '=https' --tlsv1.2 --fail --silent --show-error \
-        https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o "$scratch/aws.zip"
-    unzip -q "$scratch/aws.zip" -d "$scratch"
-    "$scratch/aws/install" --update
+if [[ $backup_mode == s3 ]]; then
+    if ! aws --version 2>&1 | grep -q '^aws-cli/2\.'; then
+        curl --proto '=https' --tlsv1.2 --fail --silent --show-error \
+            https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o "$scratch/aws.zip"
+        unzip -q "$scratch/aws.zip" -d "$scratch"
+        "$scratch/aws/install" --update
+    fi
+    aws --version
 fi
-aws --version
 command -v tcpdump tshark mergecap capinfos docker
 
 for group in hp-interactions hp-evidence; do
     getent group "$group" >/dev/null || groupadd --system "$group"
 done
-for account in hp-klipper hp-capture hp-monitor; do
+for account in hp-klipper hp-capture hp-monitor hp-https; do
     if ! id "$account" >/dev/null 2>&1; then
         if [[ $account == hp-klipper ]]; then
             # Regular allocated uid ensures Ubuntu useradd creates subuid/subgid ranges.
@@ -96,6 +104,8 @@ install -d -o hp-klipper -g hp-interactions -m 2770 "$data/interaction_logs"
 install -d -o hp-monitor -g hp-monitor -m 0700 "$data/admin"
 
 python3 -m deployment.aws.klipper.host configure "$@"
+python3 -m deployment.aws.klipper.host prepare-https
+install -m 0644 deployment/aws/klipper/nginx-https.conf "$settings/nginx-https.conf"
 chmod 0644 "$data/deployment.json"
 uid=$(id -u hp-klipper)
 install -d "/etc/systemd/system/user@$uid.service.d" /etc/systemd/system/klipper-app.service.d
@@ -108,20 +118,13 @@ cat > /etc/systemd/system/klipper-app.service.d/rootless.conf <<UNIT
 Requires=user@$uid.service
 After=user@$uid.service
 UNIT
-if python3 -c 'from deployment.aws.klipper.common import config; raise SystemExit(not config()["decoys"]["ssh"])'; then
-    cat >> /etc/systemd/system/klipper-app.service.d/rootless.conf <<'UNIT'
-[Service]
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-UNIT
-fi
 systemctl daemon-reload
 
 # Install an immutable release from the Git worktree, respecting ignore rules.
 release=$(mktemp -d "$base/releases/release-XXXXXXXX")
 chmod 0755 "$release"
-# The package manifest contains only reviewed source files.
-tar --verbatim-files-from --no-recursion -cf - -T "$repo/EC2-SOURCE-FILES" |
+git -c "safe.directory=$repo" ls-files --cached -z |
+    sort -zu | tar --null --no-recursion -cf - -T - |
     tar --no-same-owner --no-same-permissions -xf - -C "$release"
 install -d -m 0755 "$release/.honeyprint"
 install -d -o hp-klipper -g hp-interactions -m 0700 "$release/.honeyprint/launch"
@@ -182,8 +185,6 @@ with SQLiteStorage(runtime / 'events.sqlite3'), AlertStore(runtime / 'analysis.s
 with closing(open_store(runtime / 'analysis.sqlite3')):
     pass
 PY
-runuser -u hp-monitor -- "$release/.venv/bin/python" -m deployment.aws.klipper.admin initialize
-
 # S3 preflight is a private idempotent probe in this deployment namespace.
 runuser -u hp-capture -g hp-evidence -- env AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null \
     "$release/.venv/bin/python" - <<'PY'
@@ -197,7 +198,7 @@ if cfg['s3']['bucket']:
 PY
 
 install -m 0644 deployment/aws/klipper/systemd/* /etc/systemd/system/
-for unit in klipper-app.service klipper-monitor.service; do
+for unit in klipper-https.service klipper-app.service klipper-monitor.service; do
     if systemctl is-active --quiet "$unit"; then systemctl stop "$unit"; fi
 done
 cat "$scratch/provenance.env" > "$scratch/engine.env"
@@ -209,15 +210,16 @@ ENV
 install -m 0644 "$scratch/engine.env" "$settings/engine.env"
 .venv/bin/python - <<'PY' > "$scratch/app.env"
 from pathlib import Path
-from deployment.aws.klipper.common import ROOT, config
+from deployment.aws.klipper.common import DECOY_LISTEN_PORTS, ROOT, config
 cfg = config()
 for key, value in {
     'PLATFORM': 'klipper', 'PORT': '8080', 'RUNTIME_DIR': ROOT / 'interaction_logs',
     'KLIPPER_SOURCE': '', 'ANALYST_ENABLED': 'false', 'ANALYSIS_ENABLED': 'true',
     'ML_MODEL_ZIP': Path.cwd() / 'models/HoneyPrint_ATTACK_Model_v10.zip',
-    'SSH_ENABLED': str(cfg['decoys']['ssh']).lower(), 'SSH_HOST': '0.0.0.0', 'SSH_PORT': '22',
-    'MQTT_ENABLED': str(cfg['decoys']['mqtt']).lower(), 'MQTT_HOST': '0.0.0.0', 'MQTT_PORT': '1883',
-    'TELNET_ENABLED': 'false',
+    **{f'{service.upper()}_{field}': value
+       for service, port in DECOY_LISTEN_PORTS.items()
+       for field, value in {'ENABLED': str(cfg['decoys'][service]).lower(),
+                            'HOST': '0.0.0.0', 'PORT': port}.items()},
 }.items():
     print(f'HONEYPRINT_{key}={value}')
 PY
@@ -227,14 +229,22 @@ ln -s "$release" "$link"
 mv -Tf "$link" "$base/current"
 systemctl daemon-reload
 systemctl restart klipper-guard.service
+if systemctl is-active --quiet klipper-capture.service && ! python3 - <<'PY_CHECK_CAPTURE'
+from deployment.aws.klipper.common import ROOT, config, read_json
+state = read_json(ROOT / 'state' / 'collector.json', {})
+raise SystemExit(set(state.get('ports', [])) != set(config()['capture']['monitored_ports']))
+PY_CHECK_CAPTURE
+then
+    systemctl restart klipper-capture.service
+fi
 systemctl enable --now klipper-capture.service klipper-finalize.timer klipper-upload.timer
 "$base/current/deployment/aws/klipper/verify.sh" gate
 systemctl enable --now klipper-monitor.service klipper-app.service
-if ! "$base/current/deployment/aws/klipper/verify.sh"; then
+if ! systemctl start klipper-https.service || ! "$base/current/deployment/aws/klipper/verify.sh"; then
     systemctl stop klipper-app.service
     echo 'Public Klipper stopped because deployment verification failed. Capture remains independent.' >&2
     exit 1
 fi
-echo 'Klipper Mainsail is on TCP 8080. Dashboard 127.0.0.1:8090 is accessible through SSM.'
-echo 'First dashboard login uses temporary admin/admin and requires a password change.'
+echo 'Klipper Mainsail is on TCP 80, 8080 and HTTPS 443. Dashboard 127.0.0.1:8090 is accessible through SSM.'
+echo 'The private dashboard opens without a login through an SSH or SSM tunnel.'
 echo 'Capture, evidence archives, and deployment state are under /data/honeyprint/klipper.'
