@@ -40,19 +40,24 @@ for address, port in [('169.254.169.254', 80), ('127.0.0.1', 8090)]:
 PY
 if [[ ${1:-} == gate ]]; then exit 0; fi
 
-python3 - <<'PY'
+.venv/bin/python - <<'PY'
 import http.client
 import json
 from pathlib import Path
 from time import monotonic, sleep
 
-root = Path('/data/honeyprint/octoprint/interaction_logs')
+from deployment.env_config import read_env
+
+values = read_env(Path('/etc/honeyprint-octoprint/app.env'))
+instance_id = values.get('HONEYPRINT_INSTANCE_ID') or 'octo_01'
+if instance_id == 'auto':
+    instance_id = 'octo_01'
+if Path(instance_id).name != instance_id or instance_id in ('.', '..'):
+    raise SystemExit('Invalid OctoPrint instance ID in app.env.')
+credentials_path = Path('/data/honeyprint/octoprint/interaction_logs') / instance_id / 'credentials.json'
 
 def ready():
-    files = list(root.glob('*/credentials.json'))
-    if len(files) != 1:
-        return False
-    credentials = json.loads(files[0].read_text())
+    credentials = json.loads(credentials_path.read_text())
     headers = {'X-Api-Key': credentials['api_key']}
 
     def get(path):
