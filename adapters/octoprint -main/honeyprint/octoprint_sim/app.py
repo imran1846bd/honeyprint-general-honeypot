@@ -74,7 +74,7 @@ def _ui_observation(data):
 
 
 async def ui_interaction_handler(request: web.Request) -> web.Response:
-    """Record a browser action reported by static/js/ui_capture.js (no login needed)."""
+    """Record a browser action reported by static/js/vendor.bundle.js (no login needed)."""
     host = request.headers.get("Host", "")
     origin = request.headers.get("Origin")
     try:
@@ -248,12 +248,12 @@ def create_web_app(simulator, firmware, config: dict,
 
     # Terminal endpoint (for web UI direct G-code)
     app.router.add_post("/api/terminal", terminal_handler)
-    app.router.add_post("/honeyprint/interactions", ui_interaction_handler)
+    app.router.add_post("/api/stats/collect", ui_interaction_handler)
 
     # WebSocket
     app.router.add_get("/ws", websocket_handler)
     app.router.add_get("/sockjs/websocket", websocket_handler)
-    setup_analyst_routes(app)
+    # analyst routes are intentionally not exposed on the public port
 
     # Static files
     app.router.add_static("/static", str(STATIC_DIR))

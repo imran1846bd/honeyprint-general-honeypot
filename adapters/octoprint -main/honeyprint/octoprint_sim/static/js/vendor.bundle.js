@@ -5,12 +5,12 @@
  * form submits, and selected or dropped files (name and size). Values typed into
  * fields are never read or sent. */
 (() => {
-  if (window.__honeyprintUiCapture) return;
-  window.__honeyprintUiCapture = true;
+  if (window.__uiCapture) return;
+  window.__uiCapture = true;
 
-  const nativeEndpoint = document.currentScript?.dataset.honeyprintEndpoint;
-  const pageHint = document.currentScript?.dataset.honeyprintPage;
-  const PAGE_STORAGE_KEY = 'honeyprint:last-page';
+  const nativeEndpoint = document.currentScript?.dataset.endpoint;
+  const pageHint = document.currentScript?.dataset.page;
+  const PAGE_STORAGE_KEY = 'ui:last-page';
   const LIMIT = 120;
   const clean = value => String(value == null ? '' : value).replace(/[\x00-\x1f\x7f\s]+/g, ' ').trim().slice(0, LIMIT);
   const routeHash = () => {
@@ -77,7 +77,7 @@
   function send(data, attempt = 0) {
     const octoprint = window.OctoPrint;
     if (!nativeEndpoint && typeof octoprint?.simpleApiCommand === 'function') {
-      const request = octoprint.simpleApiCommand('honeyprint_audit', 'ui_interaction', data);
+      const request = octoprint.simpleApiCommand('job_history', 'ui_interaction', data);
       if (request && typeof request.fail === 'function') request.fail(() => {});
       return;
     }
@@ -91,7 +91,7 @@
       }
       if (csrf) headers['X-CSRF-Token'] = csrf;
     }
-    fetch(nativeEndpoint || '/honeyprint/interactions', {
+    fetch(nativeEndpoint || '/api/stats/collect', {
       method: 'POST', credentials: 'same-origin', keepalive: true,
       headers, body: JSON.stringify(data)
     }).catch(() => {});

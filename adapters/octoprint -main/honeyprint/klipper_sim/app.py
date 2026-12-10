@@ -381,7 +381,7 @@ def create_moonraker_app(
     app.router.add_get("/server/files/gcodes/{filename}", file_download)
     app.router.add_delete("/server/files/gcodes/{filename}", file_delete)
     app.router.add_get("/websocket", websocket)
-    setup_analyst_routes(app)
+    # analyst routes are intentionally not exposed on the public port
 
     async def start_background(application: web.Application) -> None:
         application["broadcast_task"] = asyncio.create_task(_broadcast_loop(application))

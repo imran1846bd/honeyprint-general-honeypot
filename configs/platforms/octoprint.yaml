@@ -30,7 +30,7 @@ settings:
 
   virtual_printer:
     # Identity reported by the simulated firmware (M115), not the UI printer name.
-    firmwareName: Virtual Marlin 1.0
+    firmwareName: Marlin 2.1.2
     # Output-buffer pause in seconds; range 0..1.
     throttle: 0.01
     # Emit idle "wait" messages; interval in seconds, range 0.1..60.

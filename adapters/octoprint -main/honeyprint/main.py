@@ -19,6 +19,7 @@ import logging
 import signal
 import sys
 import os
+import random
 import time
 
 from .config import load_config, HoneyPrintConfig
@@ -78,7 +79,7 @@ def emit_framework_evidence(category, data):
     for key in ("ip", "path", "status", "elapsed_ms", "filename", "size", "file_size",
                 "reason", "content_hash", "progress", "state", "line", "total_lines",
                 "estimated_seconds", "estimated_remaining", "elapsed_time", "current_layer", "total_layers",
-                "control", "page", "element", "from", "size_bytes"):
+                "control", "page", "element", "from", "size_bytes", "automatic", "source"):
         value = data.get(key)
         label = aliases.get(key, key)
         if isinstance(value, str):
@@ -102,6 +103,8 @@ class HoneyPrint:
     def __init__(self, config_dir: str | None = None):
         self.config = load_config(config_dir)
         self._setup_logging()
+        self._activity = None
+        self._last_printer_input = float("-inf")
 
         # Initialize components
         config_dict = self.config.to_dict()
@@ -166,6 +169,10 @@ class HoneyPrint:
 
     def _log_interaction(self, category: str, data: dict) -> None:
         """Central logging callback for all components."""
+        if ((category == "api_interaction" and data.get("method") in {"POST", "DELETE"}
+             and data.get("path", "").startswith(("/api/job", "/api/files", "/api/printer", "/api/connection")))
+                or category == "gcode" and data.get("source") != "print_file"):
+            self._last_printer_input = time.monotonic()
         emit_framework_evidence(category, data)
         data = {key: value for key, value in data.items() if key != "password"}
         data["category"] = category
@@ -184,6 +191,25 @@ class HoneyPrint:
                     loop.create_task(self.logger_repo.log(category, data))
             except RuntimeError:
                 pass
+
+    async def _run_stock_jobs(self, names):
+        await asyncio.sleep(random.uniform(20, 45))
+        sd = self.firmware.sd
+        last = None
+        while True:
+            if not self.simulator.print_job.is_printing and time.monotonic() - self._last_printer_input >= 120:
+                choices = [name for name in names if sd.get_file(name) is not None
+                           and sd.get_file(name) is sd.stock.get(name.upper())]
+                if choices:
+                    name = random.choice([name for name in choices if name != last] or choices)
+                    if self.simulator.start_print_file(name, sd.get_file(name).content, automatic=True):
+                        sd.select_file(name)
+                        last = name
+                        while self.simulator.print_job.is_printing:
+                            await asyncio.sleep(5)
+                        await asyncio.sleep(random.uniform(45, 120))
+                        continue
+            await asyncio.sleep(5)
 
     async def start(self) -> None:
         """Start all HoneyPrint components."""
@@ -237,6 +263,9 @@ class HoneyPrint:
         site = web.TCPSite(self._web_runner, "0.0.0.0", web_port)
         await site.start()
         logger.info("Web interface listening on port %d", web_port)
+        names = json.loads(os.environ.get("HONEYPRINT_AUTO_FILES", "[]"))
+        if names:
+            self._activity = asyncio.create_task(self._run_stock_jobs(names))
 
         logger.info("=" * 60)
         logger.info("  HoneyPrint is ACTIVE - Waiting for adversaries...")
@@ -248,6 +277,9 @@ class HoneyPrint:
         """Gracefully stop all components."""
         logger.info("Shutting down HoneyPrint...")
         self._running = False
+        if self._activity:
+            self._activity.cancel()
+            await asyncio.gather(self._activity, return_exceptions=True)
 
         await self.logger_repo.log_event("honeyprint_stop", {})
 
