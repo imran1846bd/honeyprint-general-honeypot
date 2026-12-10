@@ -187,6 +187,6 @@ if ! systemctl start octoprint-https.service || ! "$base/current/deployment/aws/
     echo 'Public OctoPrint stopped because deployment verification failed; capture remains independent.' >&2
     exit 1
 fi
-echo 'OctoPrint is on TCP 80, 8080 and HTTPS 443; dashboard is private on 127.0.0.1:8090.'
-echo 'The private dashboard requires a password change on first sign-in.'
+echo 'OctoPrint is on TCP 80, 8080 and HTTPS 443. Dashboard uses TCP 8090; dashboard-public-ip enables direct access.'
+echo 'The interaction dashboard opens directly without a login.'
 echo 'Capture, evidence archives and deployment state are under /data/honeyprint/octoprint.'

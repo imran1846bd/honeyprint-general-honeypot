@@ -48,7 +48,7 @@ For optional S3 backup on a new deployment, choose a unique deployment ID, confi
 
 OctoPrint serves on TCP 8080 and 443 through nginx, with the backend on 127.0.0.1:8081. Bootstrap can generate a self-signed certificate for the instance's public IP. Install a trusted certificate pair at `/etc/honeyprint-octoprint/tls/server.crt` and `server.key` before using public TLS with a regular browser. The webcam stays on loopback 8082 and is available through nginx.
 
-On first EC2 startup the app generates a random OctoPrint administrator password. Retrieve the initial credentials from `/data/honeyprint/octoprint/interaction_logs/octo_01/credentials.json` in an authorized SSM session and change the password in OctoPrint. Administrator access to the evidence dashboard uses a separate account.
+On first EC2 startup the app generates a random OctoPrint administrator password. Retrieve the initial credentials from `/data/honeyprint/octoprint/interaction_logs/octo_01/credentials.json` in an authorized SSM session and change the password in OctoPrint. The evidence dashboard opens directly without an account.
 
 Bootstrap installs FFmpeg. With the bundled webcam enabled in `/etc/honeyprint-octoprint/app.env`, OctoPrint takes snapshots from `http://127.0.0.1:8082/snapshot` and uses FFmpeg to render timelapses. In the OctoPrint **Timelapse** tab, select **Timed** and save before starting a print. `verify.sh` checks both the snapshot and the configured renderer.
 
@@ -58,7 +58,7 @@ Forward the dashboard with AWS CLI and the Session Manager plugin, substituting 
 aws ssm start-session --target INSTANCE_ID --document-name AWS-StartPortForwardingSession   --parameters '{"portNumber":["8090"],"localPortNumber":["18090"]}' --region us-east-1
 ```
 
-Open `http://localhost:18090`. The initial dashboard login uses temporary `admin` / `admin`. Set a new password before viewing evidence. See recorded source IPs and country estimates in Interactions and the CSV export. Install or refresh the country database on EC2 with the following command.
+Open `http://localhost:18090`. The dashboard opens directly to HoneyPrint Interactions without a login. See recorded source IPs and country estimates in Interactions and the CSV export. Install or refresh the country database on EC2 with the following command.
 
 ```bash
 sudo bash deployment/aws/octoprint/update-geoip.sh
@@ -77,7 +77,7 @@ Commission the capture with a controlled request from outside EC2 and check coun
 
 ## Direct dashboard access on TCP 8090
 
-To use the printer at PUBLIC_IP:8080 and the authenticated dashboard at PUBLIC_IP:8090, write the instance public IPv4 address into `/etc/honeyprint-octoprint/dashboard-public-ip`. This enables the dashboard listener on all IPv4 interfaces and permits the port through the deployment firewall. Dashboard authentication and CSRF checks stay enabled. Add Security Group ingress TCP 8090 from your workstation's public IP (/32). HTTP carries dashboard credentials without encryption, so use a trusted network or the private tunnel for sensitive evidence.
+To use the printer at PUBLIC_IP:8080 and the interaction dashboard at PUBLIC_IP:8090, write the instance public IPv4 address into `/etc/honeyprint-octoprint/dashboard-public-ip`. This enables the dashboard listener on all IPv4 interfaces and permits the port through the deployment firewall. The dashboard requires no login. Anyone permitted to reach it can read and export evidence and use the log-clear action. Cross-origin request checks remain enabled. Add Security Group ingress TCP 8090 from your workstation's public IP (/32). Use a trusted network or the private tunnel for sensitive evidence.
 
 After upgrading the deployment, enable direct access with the following commands, replacing PUBLIC_IP with the instance address.
 
