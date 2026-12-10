@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-[[ $EUID == 0 && -t 0 ]] || { echo 'Run with sudo from an interactive EC2 terminal.' >&2; exit 2; }
-[[ $# -le 1 ]] || { echo 'Usage: reset-web-admin.sh [instance-id]' >&2; exit 2; }
+[[ $EUID == 0 ]] || { echo 'Run with sudo on the OctoPrint EC2 host.' >&2; exit 2; }
+mode=prompt
+if [[ ${1:-} == --generate ]]; then
+    mode=generate
+    shift
+fi
+[[ $mode == generate || -t 0 ]] || { echo 'Use an interactive terminal or pass --generate.' >&2; exit 2; }
+[[ $# -le 1 ]] || { echo 'Usage: reset-web-admin.sh [--generate] [instance-id]' >&2; exit 2; }
 instance_id=${1:-octo_01}
 [[ $instance_id =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] || { echo 'Invalid instance ID.' >&2; exit 2; }
 
@@ -21,6 +27,7 @@ trap restart_web EXIT
 runuser -u hp-octoprint -g hp-interactions -- .honeyprint/octoprint-python -c '
 import getpass
 import json
+import secrets
 from pathlib import Path
 import sys
 from deployment.aws.octoprint.common import atomic_json
@@ -34,11 +41,15 @@ users = FilebasedUserManager(FilebasedGroupManager(), settings=config)
 if users.find_user(userid="admin") is None:
     raise SystemExit("The OctoPrint admin user does not exist.")
 
-password = getpass.getpass("New OctoPrint web password: ")
-if len(password) < 12:
-    raise SystemExit("Use at least 12 characters.")
-if password != getpass.getpass("Confirm new password: "):
-    raise SystemExit("Passwords did not match.")
+generated = sys.argv[2] == "generate"
+if generated:
+    password = secrets.token_urlsafe(24)
+else:
+    password = getpass.getpass("New OctoPrint web password: ")
+    if len(password) < 12:
+        raise SystemExit("Use at least 12 characters.")
+    if password != getpass.getpass("Confirm new password: "):
+        raise SystemExit("Passwords did not match.")
 
 users.change_user_password("admin", password)
 if not users.check_password("admin", password):
@@ -49,6 +60,8 @@ if credentials.is_file():
     saved.pop("password", None)
     atomic_json(credentials, saved, mode=0o600)
 print("OctoPrint web password updated.")
-' "$runtime"
+if generated:
+    print(f"OctoPrint web login: admin / {password}")
+' "$runtime" "$mode"
 trap - EXIT
 restart_web
