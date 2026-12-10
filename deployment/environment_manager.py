@@ -126,7 +126,9 @@ class OctoPrintEnvironment:
                     raise EnvironmentError('Instance directory is already in use') from None
             credentials_path = self.root / 'credentials.json'
             ec2_account = os.environ.get('_HONEYPRINT_OCTOPRINT_RANDOM_BOOTSTRAP') == '1'
-            password = secrets.token_urlsafe(24) if ec2_account else 'admin'
+            private_demo = ec2_account and Path('/etc/honeyprint-octoprint/private-demo-admin').is_file()
+            rotate_default = ec2_account and not private_demo
+            password = secrets.token_urlsafe(24) if rotate_default else 'admin'
             credentials = {'username': 'admin'}
             flags = config.get('instrumentation', {})
             settings = {
@@ -227,7 +229,7 @@ class OctoPrintEnvironment:
             shutil.copyfile(source.parents[2] / 'telemetry/ui_capture.js', assets / 'history.js')
             result = subprocess.run([str(self.python), '-c', _BOOTSTRAP],
                                     input=json.dumps({'root': str(self.root), 'username': credentials['username'],
-                                                      'password': password, 'rotate_default': ec2_account}),
+                                                      'password': password, 'rotate_default': rotate_default}),
                                     text=True, capture_output=True, check=True, timeout=30)
             account = json.loads(result.stdout.strip().splitlines()[-1])
             credentials['api_key'] = account['api_key']
