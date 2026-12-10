@@ -78,6 +78,21 @@ def browser_host(host_header, *, public=False):
     return '127.0.0.1'
 
 
+
+def browser_port(host_header, fallback, *, tls=False):
+    """Use the browser origin port across the EC2 redirect and TLS proxy."""
+    authority = str(host_header or '')
+    if authority.startswith('['):
+        suffix = authority.partition(']')[2]
+    else:
+        suffix = ':' + authority.rsplit(':', 1)[1] if ':' in authority else ''
+    if suffix.startswith(':') and suffix[1:].isascii() and suffix[1:].isdigit():
+        value = int(suffix[1:])
+        if 1 <= value <= 65535:
+            return value
+    return 443 if tls else 80 if authority else fallback
+
+
 def native_reason(output):
     """Moonraker's own error message for a refused request, bounded for evidence."""
     try:
@@ -250,7 +265,8 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
                         route = 'asset'
                     if path=='/config.json':
                         output=json.dumps({'defaultLocale':'en','defaultMode':'dark','defaultTheme':'mainsail',
-                                           'hostname':browser_host(self.headers.get('Host'), public=self.server.server_address[0]=='0.0.0.0'),'port':self.server.server_port,'path':None,
+                                           'hostname':browser_host(self.headers.get('Host'), public=self.server.server_address[0]=='0.0.0.0'),'port':browser_port(self.headers.get('Host'), self.server.server_port,
+                                               tls=self.client_address[0]=='127.0.0.1' and self.headers.get('X-HoneyPrint-TLS')=='on'),'path':None,
                                            'instancesDB':'moonraker','instances':[]}).encode()
                         status=200
                     else:
