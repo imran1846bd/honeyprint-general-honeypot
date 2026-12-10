@@ -32,7 +32,7 @@ NUMBERS = {
 }
 DEFAULTS = {name: spec[0] for name, spec in NUMBERS.items()}
 DEFAULTS.update(evidence_db_name='events.sqlite3', analysis_db_name='analysis.sqlite3', analysis_enabled=True,
-                artifact_dir='auto', camera_enabled=True, camera_source='auto')
+                artifact_dir='auto', camera_enabled=True, camera_source='auto', activity_enabled=True)
 
 
 def resolve_settings(values=None):
@@ -45,7 +45,7 @@ def resolve_settings(values=None):
         valid_type = type(value) is int if type(default) is int else type(value) in (int, float)
         if not valid_type or not low <= value <= high or not math.isfinite(value):
             raise ValueError(f'runtime.{name}: expected finite value from {low} to {high}')
-    for name in ('analysis_enabled', 'camera_enabled'):
+    for name in ('analysis_enabled', 'camera_enabled', 'activity_enabled'):
         if type(result[name]) is not bool: raise ValueError(f'runtime.{name}: expected boolean')
     for name in ('artifact_dir', 'camera_source'):
         value=result[name]

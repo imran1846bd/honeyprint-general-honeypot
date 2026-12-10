@@ -94,6 +94,7 @@ def prepare_sources(platforms, octoprint_source, klipper_source, python=None):
         if klipper_source:
             # Klipper runs from its image. The source snapshot and build context
             # are only needed while resolving or building that image.
+            print('Checking local Klipper source before startup. This may take a few minutes.', flush=True)
             with tempfile.TemporaryDirectory(prefix='.klipper-', dir=CACHE) as temporary:
                 scratch = Path(temporary)
                 source, digest = snapshot(klipper_source, 'klipper', cache=scratch)

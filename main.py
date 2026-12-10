@@ -34,6 +34,7 @@ def main(argv: Optional[Sequence[str]] = None, *,
         command.add_argument('--attach-api-key-env', help='Environment variable containing the external API key')
         if name == 'run':
             command.add_argument('--duration', type=float, help='Stop after this many ready-runtime seconds')
+            command.add_argument('--local-ready-file', type=Path, help=argparse.SUPPRESS)
     stop = commands.add_parser('stop', help='Request graceful shutdown of a running framework')
     stop.add_argument('--runtime-dir', type=Path, default=Path('.honeyprint'))
     args = parser.parse_args(argv)
@@ -69,16 +70,20 @@ def main(argv: Optional[Sequence[str]] = None, *,
             return 0
         from core.runtime import FrameworkRuntime
         app = FrameworkRuntime(config, active_registry, base_dir=config_path.parent,
-                               runtime_dir=args.runtime_dir)
+                               runtime_dir=args.runtime_dir, interaction_only=args.local_ready_file is not None)
         # SIGTERM, Ctrl-C and the stop command all request owned cleanup.
         previous = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGTERM, lambda *_: app.stop_event.set())
+        ready_instances = set()
         def ready(instance, report):
             platform = instance.plan.config['platform']
             port = instance.plan.config['services'].get('web_port')
             print(f'{instance.instance_id}: ready; platform={platform}; http://127.0.0.1:{port}', flush=True)
             if instance.deployment == 'managed' and platform == 'octoprint':
                 print(f'Local research login: {args.runtime_dir.absolute() / instance.instance_id / "credentials.json"}', flush=True)
+            ready_instances.add(instance.instance_id)
+            if args.local_ready_file and len(ready_instances) == len(config['instances']):
+                args.local_ready_file.touch(exist_ok=False)
         try:
             result = app.run(duration=args.duration, on_ready=ready)
         finally:
@@ -101,6 +106,9 @@ def main(argv: Optional[Sequence[str]] = None, *,
         return 1
     except (ValueError, RuntimeError, OSError):
         # Library APIs retain diagnostic causes; CLI never dumps secret-bearing input.
+        if os.environ.get('HONEYPRINT_DEBUG_TRACEBACK') == '1':
+            import traceback
+            traceback.print_exc()
         print('Operation failed. Check configuration, pinned runtime and owned instance logs.', file=sys.stderr)
         return 1
 

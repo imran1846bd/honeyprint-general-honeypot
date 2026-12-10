@@ -21,7 +21,7 @@ KEYS |= {'HONEYPRINT_TELNET_ENABLED', 'HONEYPRINT_TELNET_HOST', 'HONEYPRINT_TELN
 KEYS |= {'HONEYPRINT_MQTT_ENABLED', 'HONEYPRINT_MQTT_HOST', 'HONEYPRINT_MQTT_PORT',
          'HONEYPRINT_MQTT_USERNAME', 'HONEYPRINT_MQTT_PASSWORD'}
 KEYS |= {'HONEYPRINT_CAPTURE_REQUESTS', 'HONEYPRINT_CAPTURE_COMMANDS', 'HONEYPRINT_CAPTURE_STATE_CHANGES'}
-KEYS.update({'HONEYPRINT_ML_MODEL_ZIP', 'HONEYPRINT_LOCAL_PCAP_DIR'})
+KEYS.add('HONEYPRINT_ML_MODEL_ZIP')
 
 
 def read_env(path):
@@ -159,7 +159,6 @@ def build_config(values,base,output):
         config['telemetry'][flag] = raw == 'true'
     config_path=output/'config.yaml';config_path.write_text(yaml.safe_dump(config,sort_keys=False))
     return {'config':config,'config_path':config_path,
-            'local_pcap_dir':path('HONEYPRINT_LOCAL_PCAP_DIR'),
             'runtime_dir':path('HONEYPRINT_RUNTIME_DIR',str(ROOT/'.honeyprint/quickstart')),
             'dashboard_port':port(values.get('HONEYPRINT_DASHBOARD_PORT'),8090),
             'model_zip':path('HONEYPRINT_ML_MODEL_ZIP'),

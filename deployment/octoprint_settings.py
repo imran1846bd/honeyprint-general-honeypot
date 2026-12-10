@@ -6,7 +6,7 @@ import math
 DEFAULTS = {
     'appearance': {'color': 'default', 'showFahrenheitAlso': False},
     'virtual_printer': {
-        'firmwareName': 'Virtual Marlin 1.0',
+        'firmwareName': 'Marlin 2.1.2',
         'throttle': 0.01, 'sendWait': False, 'waitInterval': 1.0,
         'rxBuffer': 64, 'commandBuffer': 4,
         'supportM112': True, 'echoOnM117': True,

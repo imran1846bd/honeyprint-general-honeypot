@@ -6,8 +6,10 @@ exclusive lock prevents two framework processes from sharing an instance root.
 """
 
 import fcntl
+import hashlib
 import json
 import os
+import time
 from pathlib import Path
 import shutil
 import signal
@@ -18,6 +20,15 @@ import yaml
 from core.profile_loader import load_profile, octoprint_profile
 from recipes.octoprint import OCTOPRINT_VERSION
 from deployment.source_camera import SourceCamera
+
+
+RETIRED_EXAMPLES = {
+    'uploads/honeyprint-progress-layers.gcode': '747f7bf0db53a2e0dd2b068e61806c7c0b3d3a002c65813e5d59b054c637d5ae',
+    'uploads/honeyprint-progress-rings.gcode': 'b6da9f6f2c53d7a1a599938512dee7ac2a1250e3a7262f7a7c0709e1f8922335',
+    'uploads/honeyprint-progress-square.gcode': '73369aecc8cd37b774994362953450dfcc2cd0560a75c466e63d77b296d28733',
+    'uploads/klipper_print_demo.gcode': '7c9fb1c576c69070581003789aa987b33fb9fad47b7a140f0e3c9318958fbc15',
+    'printerProfiles/virtual_lab.profile': '7f074a8ce93f640f891bea78f025049e0ed9980708bc026bec259e7d91969674',
+}
 
 
 class EnvironmentError(RuntimeError):
@@ -33,8 +44,11 @@ args = json.load(sys.stdin)
 s = settings(init=True, basedir=args['root'])
 g = FilebasedGroupManager()
 u = FilebasedUserManager(g, settings=s)
-u.add_user(args['username'], args['password'], groups=[g.admin_group], active=True, overwrite=True)
-print(json.dumps({'api_key': u.generate_api_key(args['username'])}))
+user = u.find_user(userid=args['username'])
+if user is None:
+    u.add_user(args['username'], args['password'], groups=[g.admin_group], active=True)
+    user = u.find_user(userid=args['username'])
+print(json.dumps({'api_key': user.as_dict().get('apikey') or u.generate_api_key(args['username'])}))
 '''
 
 
@@ -63,6 +77,21 @@ class OctoPrintEnvironment:
         with open(path, 'w', encoding='utf-8') as stream:
             os.chmod(path, 0o600)
             json.dump(data, stream)
+
+    def retire_examples(self, profile_id):
+        """Move unchanged built-in examples out of OctoPrint's file and profile folders."""
+        for relative, digest in RETIRED_EXAMPLES.items():
+            current = self.root / relative
+            if (current.stem == profile_id or current.is_symlink() or not current.is_file()
+                    or current.stat().st_size > 16_384
+                    or hashlib.sha256(current.read_bytes()).hexdigest() != digest):
+                continue
+            archive = self.root / 'retired-examples' / relative
+            archive.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not archive.exists():
+                current.rename(archive)
+            elif archive.is_file() and hashlib.sha256(archive.read_bytes()).hexdigest() == digest:
+                current.unlink()
 
     def prepare(self, config, *, audit_port: int, audit_token: str, common_settings=None) -> dict:
         from core.runtime_settings import resolve_settings
@@ -93,34 +122,46 @@ class OctoPrintEnvironment:
             credentials = {'username': 'admin', 'password': 'admin'}
             flags = config.get('instrumentation', {})
             settings = {
+                # seenWizards: a printer in use has dismissed the setup wizards long ago.
                 'server': {'firstRun': False, 'onlineCheck': {'enabled': False},
-                           'pluginBlocklist': {'enabled': False}, 'commands': {}},
+                           'pluginBlocklist': {'enabled': False}, 'commands': {},
+                           'seenWizards': {'file_check': 1, 'corewizard': 4, 'achievements': 1}},
                 'plugins': {
-                    '_disabled': ['discovery', 'softwareupdate'],
+                    # honeypot_audit: a research collector bundled in the pinned source; HoneyPrint
+                    # records through job_history, and the name must not reach the plugin list.
+                    '_disabled': ['discovery', 'softwareupdate', 'honeypot_audit'],
                     'tracking': {'enabled': False},
                     'virtual_printer': {'enabled': True, 'hasBed': profile['heated_bed'],
-                                        'numExtruders': 1},
-                    'honeyprint_audit': {'port': audit_port, 'token': audit_token,
+                                        'numExtruders': 1, 'simulated_errors': []},
+                    'job_history': {'port': audit_port, 'token': audit_token,
                                         'instance_id': self.instance_id,
                                         'http': flags.get('http', True),
                                         'gcode': flags.get('gcode', True),
                                         'state': flags.get('state', True)},
                     'discovery': {'publicHost': '127.0.0.1', 'upnp': {'enabled': False}},
                 },
-                'serial': {'port': 'VIRTUAL', 'autoconnect': False},
+                'serial': {'port': 'VIRTUAL', 'autoconnect': False,
+                           'blacklistedPorts': ['/dev/*', 'COM*']},
                 'printerProfiles': {'default': profile['id']},
             }
             from deployment.octoprint_settings import resolve_octoprint_settings
             specific = resolve_octoprint_settings(config.get('octoprint_settings', {}))
             settings['plugins']['virtual_printer'].update(specific['virtual_printer'])
-            settings['appearance']={**specific['appearance'], 'name':profile['name']}
+            # The default boot banner says "Marlin: Virtual Marlin!"; send what a Marlin 2.1 board prints.
+            settings['plugins']['virtual_printer']['resetLines'] = [
+                'start', 'Marlin 2.1.2', 'echo: Last Updated: 2023-03-21 | Author: (Creality, Ender-3 V2)',
+                'echo:Compiled: Mar 21 2023', 'echo: Free Memory: 23143  PlannerBufferBytes: 1792',
+                'echo:SD card ok']
+            # The virtual printer must stay enabled, but a normal install shows no settings tab for it.
+            settings['appearance']={**specific['appearance'], 'name':profile['name'],
+                                    'components': {'disabled': {'settings': ['plugin_virtual_printer']}}}
             # Keep an explicit non-default common limit authoritative for callers.
             native_upload_limit = specific.get('uploads', {}).get('maxSize', common['upload_max_bytes'])
             if common['upload_max_bytes'] != 1048576:
                 native_upload_limit = common['upload_max_bytes']
             settings['server'].update(maxSize=common['request_max_bytes'],
                                       uploads={'maxSize': native_upload_limit})
-            settings['temperature']={'profiles':[{'name':'HoneyPrint Preheat','extruder':common['preheat_hotend_c'],
+            settings['temperature']={'profiles':[{'name':'PLA','extruder':common['preheat_hotend_c'],
                 'bed':common['preheat_bed_c'] if profile['heated_bed'] else 0}]}
             source_dir = os.environ.get('_HONEYPRINT_OCTOPRINT_SOURCE_DIR')
             camera_source=common['camera_source']
@@ -136,25 +177,38 @@ class OctoPrintEnvironment:
                 settings['plugins']['_disabled'].append('classicwebcam')
             for folder in ('plugins', 'printerProfiles', 'uploads'):
                 (self.root / folder).mkdir(exist_ok=True)
+            self.retire_examples(profile['id'])
+            # The File Check plugin's last full check: weeks ago, not "unknown".
+            check_info = self.root / 'data' / 'file_check' / 'last_check_info.json'
+            if not check_info.exists():
+                check_info.parent.mkdir(parents=True, exist_ok=True)
+                check_info.write_text(json.dumps({'version': 1, 'timestamp': int(time.time()) - 23 * 86400}))
             # Offer the same printable G-code files as Klipper. Only missing files are added;
             # nothing already in uploads (including files visitors sent) is overwritten.
-            project = Path(__file__).resolve().parents[1]
-            for example in [project / 'examples' / 'klipper_print_demo.gcode', *sorted((project / 'gcode').glob('*.gcode'))]:
+            from core.stock_gcode import LONG_JOB_MIN_HEIGHT, marlin_stock, stock_files, uploaded_at
+            volume = profile['volume']
+            long_jobs = min(volume['width'], volume['depth']) >= 210 and volume['height'] >= LONG_JOB_MIN_HEIGHT
+            for example in stock_files(octoprint=long_jobs):
                 target = self.root / 'uploads' / example.name
                 if example.is_file() and not target.exists():
-                    shutil.copyfile(example, target)
+                    target.write_bytes(marlin_stock(example))
+                    when = uploaded_at(example.name, time.time())
+                    os.utime(target, (when, when))
             config_path = self.root / 'config.yaml'
             config_path.write_text(yaml.safe_dump(settings), encoding='utf-8')
             os.chmod(config_path, 0o600)
             (self.root / 'printerProfiles' / (profile['id'] + '.profile')).write_text(
                 yaml.safe_dump(octoprint_profile(profile)), encoding='utf-8',
             )
+            # Earlier releases installed the monitor under a name that identified the honeypot.
+            for legacy in ('plugins/honeyprint_audit.py', 'plugins/static/js/ui_capture.js'):
+                (self.root / legacy).unlink(missing_ok=True)
             source = Path(__file__).resolve().parents[1] / 'adapters/octoprint/audit_plugin.py'
-            shutil.copyfile(source, self.root / 'plugins/honeyprint_audit.py')
+            shutil.copyfile(source, self.root / 'plugins/job_history.py')
             assets = self.root / 'plugins/static/js'
             assets.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source.with_name('controls.js'), assets / 'controls.js')
-            shutil.copyfile(source.parents[2] / 'telemetry/ui_capture.js', assets / 'ui_capture.js')
+            shutil.copyfile(source.parents[2] / 'telemetry/ui_capture.js', assets / 'history.js')
             result = subprocess.run([str(self.python), '-c', _BOOTSTRAP],
                                     input=json.dumps({'root': str(self.root), 'username': credentials['username'], 'password': credentials['password']}),
                                     text=True, capture_output=True, check=True, timeout=30)

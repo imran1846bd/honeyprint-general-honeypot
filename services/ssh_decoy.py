@@ -22,7 +22,7 @@ from services.printer_control import PrinterControl, ControlError, FILENAME, MAX
 from services.command_features import command_features
 
 
-PROMPT = b'printer@honeyprint:~$ '
+PROMPT = b'pi@mainsailos:~$ '
 MAX_COMMAND = 4096
 
 
@@ -35,7 +35,7 @@ def command_metadata(command):
 
 
 def response(command, control=None):
-    """Return a bounded virtual-printer reply without invoking a host shell."""
+    """Return a bounded printer-console reply without invoking a host shell."""
     verb = command.strip().split(' ', 1)[0].lower()
     if verb in ('exit', 'logout'):
         return b'logout\r\n', 0, True
@@ -53,14 +53,14 @@ def response(command, control=None):
     if verb in ('status', 'm105'):
         return b'Printer: idle\r\nT:25.0 /0.0 B:25.0 /0.0\r\n', 0, False
     if verb == 'm115':
-        return b'FIRMWARE_NAME:HoneyPrint Virtual Printer\r\n', 0, False
+        return b'FIRMWARE_NAME:Klipper v0.12.0 PROTOCOL_VERSION:1.0\r\n', 0, False
     if verb == 'ls':
         return b'jobs  logs  printer.cfg\r\n', 0, False
     if verb == 'pwd':
-        return b'/home/printer\r\n', 0, False
+        return b'/home/pi\r\n', 0, False
     if verb == 'whoami':
-        return b'printer\r\n', 0, False
-    return b'Command unavailable in virtual printer console\r\n', 127, False
+        return b'pi\r\n', 0, False
+    return b'Unknown command\r\n', 127, False
 
 
 class DecoySession(paramiko.ServerInterface):
@@ -123,7 +123,7 @@ def host_key(path):
     return key
 
 
-def serve(host, port, username, password, database, instance_id, platform, key_path, ready_file=None, control=None, *, listener_fd=None):
+def serve(host, port, username, password, database, instance_id, platform, key_path, ready_file=None, control=None):
     stop = threading.Event()
     active = set()
     active_lock = threading.Lock()
@@ -137,16 +137,9 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
             storage.write_batch([event])
 
         key = host_key(key_path)
-        if listener_fd is None:
-            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind((host, port))
-        else:
-            listener = socket.socket(fileno=listener_fd)
-            listener.set_inheritable(False)
-            if listener.getsockname() != (host, port):
-                listener.close()
-                raise ValueError('Unexpected inherited SSH listener address')
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((host, port))
         listener.listen(32)
         listener.settimeout(0.5)
 
@@ -224,11 +217,11 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
                             channel.sendall(reply)
                             channel.send_exit_status(code)
                             continue
-                        channel.sendall(b'HoneyPrint virtual printer console\r\n' + PROMPT)
+                        channel.sendall(b'Linux mainsailos 6.1.21-v8+ #1642 SMP PREEMPT aarch64\r\n\r\nLast login: Mon Dec  7 21:14:09 2026 from 192.168.1.20\r\n' + PROMPT)
                         buffer = bytearray()
                         upload_name = None
                         upload_lines = bytearray()
-                        while not stop.is_set() and transport.is_active() and not channel.closed:
+                        while not stop.is_set() and transport.is_active():
                             try:
                                 data = channel.recv(1024)
                             except socket.timeout:
@@ -271,12 +264,10 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
                                         else:
                                             channel.sendall(b'\r\nUse upload NAME.gcode\r\n' + PROMPT)
                                         continue
-                                    reply, code, should_exit = response(command, control)
+                                    reply, _, should_exit = response(command, control)
                                     channel.sendall(b'\r\n' + reply)
                                     if should_exit:
-                                        channel.send_exit_status(code)
-                                        channel.close()
-                                        break
+                                        return
                                     channel.sendall(PROMPT)
                                 elif byte in (8, 127):
                                     if buffer:
@@ -336,7 +327,6 @@ def main(argv=None):
     parser.add_argument('--platform', required=True)
     parser.add_argument('--host-key', type=Path, required=True)
     parser.add_argument('--ready-file', type=Path)
-    parser.add_argument('--listener-fd', type=int, help=argparse.SUPPRESS)
     parser.add_argument('--control-port', type=int)
     parser.add_argument('--runtime-dir', type=Path)
     args = parser.parse_args(argv)
@@ -346,7 +336,7 @@ def main(argv=None):
         parser.error('SSH credentials are missing')
     control = PrinterControl(args.platform, args.control_port, args.runtime_dir, args.instance_id) if args.control_port else None
     serve(args.host, args.port, username, password, args.database,
-          args.instance_id, args.platform, args.host_key, args.ready_file, control, listener_fd=args.listener_fd)
+          args.instance_id, args.platform, args.host_key, args.ready_file, control)
 
 
 if __name__ == '__main__':

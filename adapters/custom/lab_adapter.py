@@ -33,6 +33,8 @@ from telemetry.artifact_storage import ArtifactStorage
 from telemetry.analysis.evidence import EvidenceReader
 from telemetry.ui_capture import SCRIPT, read_observation
 from core.gcode_files import safe_label, valid_gcode_name
+from core.print_activity import JobScheduler
+from core.stock_gcode import marlin_stock, stock_files
 from urllib.parse import quote, unquote
 from dashboard.classification import SCANNER_TOOLS, WORDLIST_TOOLS
 from services.command_features import command_features
@@ -67,6 +69,12 @@ def valid_digest(value):
     return isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) is not None
 
 
+def lab_stock(path):
+    """Stock file as the lab's G-code interpreter accepts it (no motor-release M84)."""
+    return b''.join(line for line in marlin_stock(path).splitlines(keepends=True)
+                    if line.split(b';')[0].split()[:1] != [b'M84'])
+
+
 @dataclass
 class LabHandle:
     server: object = field(repr=False)
@@ -82,6 +90,7 @@ class LabHandle:
     observer_thread: object = field(default=None, repr=False)
     simulation_thread: object = field(default=None, repr=False)
     evidence_lock: object = field(default_factory=threading.Lock, repr=False)
+    visitor: object = field(default_factory=threading.local, repr=False)
     received: int = 0
     dropped: int = 0
     errors: int = 0
@@ -93,6 +102,8 @@ class LabHandle:
     job_progress: float = 0.0
     job_generation: int = 0
     job_worker: object = field(default=None, repr=False)
+    job_automatic: bool = False
+    activity: object = field(default=None, repr=False)
 
     def __post_init__(self):
         self.simulator = PrinterSimulator(self.profile)
@@ -102,6 +113,17 @@ class LabHandle:
         return self.simulator.motion.position
 
     def emit(self, kind, action, outcome, metadata=None, *, source='custom'):
+        peer = getattr(self.visitor, 'address', None)
+        if peer and not (metadata or {}).get('peer'):
+            metadata = dict(metadata or {}, peer=peer)
+        if (metadata or {}).get('automatic'):
+            return
+        if self.job_automatic and (
+            (kind == 'printer.job' and action in ('start', 'complete', 'failed', 'progress'))
+            or (kind == 'printer.state' and action == 'poll' and self.job_state in ('printing', 'paused'))
+            or (threading.current_thread() is self.job_worker and kind in ('manufacturing.stage', 'printer.command'))
+        ):
+            return
         try:
             # Wait briefly for the collector instead of dropping evidence during bursts.
             self.events.put({'source': source, 'event_type': kind, 'action': action,
@@ -159,7 +181,7 @@ class LabHandle:
                         last_readings = readings
                     last_poll = now
 
-    def run_selected_job(self):
+    def run_selected_job(self, automatic=False):
         with self.lock:
             name = self.selected
             if not name or self.artifacts is None:
@@ -167,7 +189,7 @@ class LabHandle:
             if self.job_state in ('printing', 'paused'):
                 raise RequestRejected('A print is already active')
             if not self.simulator.powered:
-                raise RequestRejected('The virtual printer is stopped')
+                raise RequestRejected('The printer is offline')
             try:
                 content = self.artifacts.read(self.files[name], max_bytes=MAX_JOB_BYTES)
                 prepared = build_preparation(job_intake(content, name=name), self.simulator)
@@ -176,13 +198,15 @@ class LabHandle:
             commands = prepared['commands']
             self.job_name = name
             self.job_progress = 0.0
+            self.job_automatic = automatic
             self.job_state = 'printing'
             self.simulator.print_layers.clear()
             self.job_generation += 1
             generation = self.job_generation
             self.emit('printer.job', 'start', 'accepted', {'filename': name})
-            for stage in ('job_intake', 'build_preparation'):
-                self.emit('manufacturing.stage', stage, 'completed', {'filename': name, 'sha256': prepared['sha256']})
+            if not automatic:
+                for stage in ('job_intake', 'build_preparation'):
+                    self.emit('manufacturing.stage', stage, 'completed', {'filename': name, 'sha256': prepared['sha256']})
 
         def work():
             try:
@@ -286,6 +310,48 @@ class LabAdapter(PlatformAdapter):
                 max_artifacts=settings['artifact_max_files'],
                 max_file_bytes=None if settings['artifact_max_file_bytes'] == 1048576 else settings['artifact_max_file_bytes'])
 
+    def seed_stock(self, handle):
+        """Give the printer the files of a used machine; files already present are left as they are."""
+        if handle.artifacts is None:
+            return
+        files = dict(handle.files)
+        for path in stock_files():
+            if path.name not in files:
+                files[path.name] = handle.artifacts.store(lab_stock(path))['sha256']
+        if files != handle.files:
+            handle.save_files(files)
+
+    def start_activity(self, handle):
+        """Run stock jobs on the printer's own job path, so it looks used."""
+        def state():
+            with handle.lock:
+                busy = handle.job_state in ('printing', 'paused')
+                return (bool(handle.simulator.powered), busy, handle.job_name if busy else None,
+                        handle.job_state == 'paused')
+
+        def start_print(name):
+            with handle.lock:
+                if name not in handle.files:
+                    return False
+                handle.selected = name
+                try:
+                    handle.run_selected_job(automatic=True)
+                except RequestRejected:
+                    return False
+                return True
+
+        def resume_print(name):
+            with handle.lock:
+                if handle.job_state != 'paused' or handle.job_name != name:
+                    return False
+                handle.job_state = 'printing'
+                handle.emit('printer.job', 'resume', 'observed', dict(handle.job_status(), automatic=True))
+                return True
+
+        handle.activity = JobScheduler(handle.stopped, state, start_print, lambda name: None, name='custom',
+                                       resume_print=resume_print)
+        handle.activity.start()
+
     def load_files(self, handle, instance_id):
         if handle.artifacts is None:
             return
@@ -325,6 +391,14 @@ class LabAdapter(PlatformAdapter):
         class Handler(CustomRequestHandler):
             server_version = 'nginx/1.18.0'
             sys_version = ''
+
+            def setup(self):
+                super().setup()
+                adapter._handle.visitor.address = str(self.client_address[0])[:64]
+
+            def finish(self):
+                adapter._handle.visitor.address = None
+                super().finish()
 
             def from_console(self):
                 supplied = self.headers.get('X-HoneyPrint-Control') if self.headers else None
@@ -366,7 +440,7 @@ class LabAdapter(PlatformAdapter):
                 if route == '/':
                     page = PAGE.replace('__PRINTER_NAME__', escape(h.profile['name']))
                     self.respond(200, page.encode(), 'text/html; charset=utf-8')
-                elif route == '/honeyprint-interactions.js':
+                elif route == '/assets/vendor-3f9c1a7e.js':
                     self.respond(200, SCRIPT, 'text/javascript; charset=utf-8')
                 elif route == '/favicon.ico':
                     # Every browser asks for it; a 404 would look like a scan of the printer.
@@ -415,16 +489,18 @@ class LabAdapter(PlatformAdapter):
             def do_POST(self):
                 h = adapter._handle
                 route = self.route
-                if route not in ('/api/command', '/api/job', '/api/preheat', '/api/files', '/honeyprint/interactions'):
+                if route not in ('/api/command', '/api/job', '/api/preheat', '/api/files', '/api/stats/collect'):
                     self.respond(404, {'error': 'Unknown endpoint'})
                     return
+                if route != '/api/stats/collect' and adapter._handle.activity is not None:
+                    adapter._handle.activity.visitor_active()
                 length = 0
                 upload_name = None
                 request_digest = None
                 evidence = {}
                 action = 'execute'
                 try:
-                    if route == '/honeyprint/interactions':
+                    if route == '/api/stats/collect':
                         event = read_observation(self)
                         h.emit(event['event_type'], event['action'], event['outcome'],
                                event['metadata'], source=event['source'])
@@ -604,7 +680,7 @@ class LabAdapter(PlatformAdapter):
                 h.emit('printer.job', 'submit', 'accepted', artifact)
                 for event in events:
                     h.emit('manufacturing.stage', event['stage'], event['outcome'], artifact)
-                response = {'simulation': True, 'sha256': result['sha256'], 'stage': result['stage']}
+                response = {'sha256': result['sha256'], 'stage': result['stage']}
                 if 'inspection' in result:
                     response['inspection'] = result['inspection']
                 return response
@@ -642,6 +718,7 @@ class LabAdapter(PlatformAdapter):
             handle = LabHandle(server, self._profile, stages=tuple(plan['config'].get('stages', ())),
                                artifacts=self._artifacts)
             self.load_files(handle, plan['config']['id'])
+            self.seed_stock(handle)
         except Exception:
             server.server_close()
             raise
@@ -650,6 +727,8 @@ class LabAdapter(PlatformAdapter):
         handle.server_thread.start()
         handle.simulation_thread = threading.Thread(target=handle.simulate_idle, daemon=True)
         handle.simulation_thread.start()
+        if self._settings['activity_enabled'] and self._profile['heated_bed'] and handle.artifacts is not None:
+            self.start_activity(handle)
         handle.emit('printer.state', 'start', 'operational')
         return handle
 
@@ -692,7 +771,7 @@ class LabAdapter(PlatformAdapter):
         handle.server.server_close()
         if handle.server_thread and handle.server_thread.ident is not None:
             handle.server_thread.join(timeout=3)
-        for worker in (handle.simulation_thread, handle.job_worker):
+        for worker in (handle.simulation_thread, handle.job_worker, handle.activity and handle.activity.thread):
             if worker:
                 worker.join()
         handle.observer_done.set()

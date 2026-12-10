@@ -1,4 +1,4 @@
-; HoneyPrint virtual printer demo - movement and visible job progress
+; Calibration movement and progress test
 G28
 M104 S180
 M140 S50

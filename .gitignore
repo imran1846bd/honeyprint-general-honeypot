@@ -30,3 +30,11 @@ adapters/octoprint -main/venv/
 .env
 .env.*
 !.env.example
+
+# Keep instance evidence and operating credentials out of source snapshots.
+*.pem
+*.key
+*.pcap
+*.pcapng
+*.sqlite3*
+credentials.json

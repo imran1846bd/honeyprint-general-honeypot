@@ -50,7 +50,7 @@ def load_profile(path: str | Path) -> dict:
 def octoprint_profile(profile: dict) -> dict:
     """Translate an already validated HoneyPrint profile to OctoPrint geometry."""
     return {
-        'id': profile['id'], 'name': profile['name'], 'model': 'HoneyPrint virtual printer',
+        'id': profile['id'], 'name': profile['name'], 'model': 'Ender-3 V2',
         'color': 'default', 'heatedChamber': False,
         'axes': {axis: {'speed': speed, 'inverted': False}
                  for axis, speed in [('x', 6000), ('y', 6000), ('z', 200), ('e', 300)]},

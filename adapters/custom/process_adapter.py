@@ -143,10 +143,10 @@ class CustomProcessAdapter(PlatformAdapter):
                     try:
                         if not self.path.startswith('/') or len(self.path) > 8192:
                             raise ValueError()
-                        if self.route == '/honeyprint-interactions.js' and self.command in ('GET', 'HEAD'):
+                        if self.route == '/assets/vendor-3f9c1a7e.js' and self.command in ('GET', 'HEAD'):
                             self.finish_response(200, SCRIPT, [('Content-Type', 'text/javascript; charset=utf-8')])
                             return
-                        if self.route == '/honeyprint/interactions' and self.command == 'POST':
+                        if self.route == '/api/stats/collect' and self.command == 'POST':
                             event = read_observation(self)
                             self.record(event['event_type'], event['action'], event['outcome'], event['metadata'])
                             self.finish_response(204, b'', [])
@@ -202,8 +202,8 @@ class CustomProcessAdapter(PlatformAdapter):
                         if (self.command == 'GET' and status == 200
                                 and response.headers.get_content_type() == 'text/html'
                                 and response.getheader('Content-Encoding', 'identity').lower() == 'identity'):
-                            script = b'<script src="/honeyprint-interactions.js" defer></script>'
-                            if not re.search(br'honeyprint-interactions\.js', body, re.I):
+                            script = b'<script src="/assets/vendor-3f9c1a7e.js" defer></script>'
+                            if not re.search(br'vendor-3f9c1a7e\.js', body, re.I):
                                 body, inserted = re.subn(br'</body\s*>', lambda match: script + match.group(),
                                                         body, count=1, flags=re.I)
                                 if not inserted:

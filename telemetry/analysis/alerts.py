@@ -37,18 +37,27 @@ class AlertStore:
                 severity TEXT NOT NULL, payload TEXT NOT NULL)''')
             self._connection.execute('''CREATE TABLE IF NOT EXISTS cursors (
                 source TEXT PRIMARY KEY, sequence INTEGER NOT NULL)''')
+            self._connection.execute('CREATE TABLE IF NOT EXISTS ml_control (key TEXT PRIMARY KEY, value INTEGER NOT NULL)')
+            self._connection.execute("INSERT OR IGNORE INTO ml_control VALUES ('generation', 0)")
+
+    def generation(self) -> int:
+        with self._lock:
+            return self._connection.execute("SELECT value FROM ml_control WHERE key='generation'").fetchone()[0]
 
     def cursor(self, source: str) -> int:
         with self._lock:
             row = self._connection.execute('SELECT sequence FROM cursors WHERE source = ?', (source,)).fetchone()
             return row[0] if row else 0
 
-    def write_batch(self, findings, *, source: str, cursor: int) -> int:
+    def write_batch(self, findings, *, source: str, cursor: int, generation=None) -> int:
         if not isinstance(source, str) or not source or type(cursor) is not int or cursor < 0:
             raise ValueError('Analysis source and cursor are invalid')
         records = [validate_finding(finding) for finding in findings]
         inserted = 0
         with self._lock, self._connection:
+            self._connection.execute('BEGIN IMMEDIATE')
+            if generation is not None and self.generation() != generation:
+                return 0
             for record in records:
                 payload = json.dumps(record, sort_keys=True, separators=(',', ':'))
                 previous = self._connection.execute('SELECT payload FROM findings WHERE finding_id = ?',

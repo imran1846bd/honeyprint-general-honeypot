@@ -1,7 +1,7 @@
 [Unit]
 Description=HoneyPrint Klipper, Mainsail and virtual AVR printer
 Requires=klipper-guard.service
-Wants=klipper-capture.service klipper-https.service
+Wants=klipper-capture.service
 After=klipper-guard.service klipper-capture.service
 RequiresMountsFor=/data/honeyprint
 BindsTo=data-honeyprint.mount
@@ -16,7 +16,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=TZ=UTC
 EnvironmentFile=/etc/honeyprint-klipper/engine.env
 ExecStartPre=+/opt/honeyprint-klipper/current/deployment/aws/klipper/verify.sh gate start
-ExecStart=/opt/honeyprint-klipper/current/.venv/bin/python quickstart.py --env-file /etc/honeyprint-klipper/app.env --no-bootstrap
+ExecStart=/opt/honeyprint-klipper/current/.venv/bin/python quickstart.py --env-file /etc/honeyprint-klipper/app.env --no-bootstrap --preserve-evidence
 Restart=on-failure
 RestartSec=12
 TimeoutStopSec=75

@@ -119,9 +119,46 @@ class KlipperEnvironment:
         return json.loads(raw)['result']
 
     def reset_mcu(self):
-        """Reset the emulated AVR board (the container supervisor restarts it on SIGUSR1)."""
-        docker('exec', self.name, '/opt/klippy-env/bin/python', '-c',
-               'import os,signal; os.kill(1, signal.SIGUSR1)', timeout=10)
+        """Ask the container supervisor to restart the emulated AVR and Klipper host."""
+        code = """
+import os, signal, time
+from pathlib import Path
+
+serial = Path('/tmp/pseudoserial')
+
+def generation():
+    try:
+        state = serial.lstat()
+        return (state.st_ino, state.st_ctime_ns) if serial.exists() else None
+    except FileNotFoundError:
+        return None
+
+previous = generation()
+os.kill(1, signal.SIGUSR1)
+deadline = time.monotonic() + 15
+while time.monotonic() < deadline:
+    current = generation()
+    if current is not None and current != previous:
+        break
+    time.sleep(0.05)
+else:
+    raise SystemExit('The replacement AVR serial port did not appear')
+"""
+        docker('exec', self.name, '/opt/klippy-env/bin/python', '-c', code, timeout=18)
+
+    def stock_matches(self, filename, checksum):
+        """Verify the current copy inside Moonraker's ephemeral G-code directory."""
+        code = """
+import hashlib, pathlib, sys
+path = pathlib.Path('/data/gcodes') / sys.argv[1]
+with path.open('rb') as stream:
+    print(hashlib.sha256(stream.read(1048577)).hexdigest())
+"""
+        try:
+            return docker('exec', self.name, '/opt/klippy-env/bin/python', '-c', code, filename,
+                          timeout=3) == checksum
+        except AdapterError:
+            return False
 
     def diagnostic_tail(self):
         if not self.created_container:
