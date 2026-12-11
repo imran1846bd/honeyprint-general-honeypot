@@ -13,6 +13,8 @@ WorkingDirectory=/opt/honeyprint-klipper/current
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=TZ=UTC
 ExecStart=/opt/honeyprint-klipper/current/.venv/bin/python -m deployment.aws.klipper.monitor
+Nice=10
+CPUWeight=10
 Restart=on-failure
 RestartSec=5
 UMask=0007

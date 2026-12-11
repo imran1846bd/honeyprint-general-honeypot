@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
-from threading import Lock
+from threading import Lock, Thread
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -635,7 +635,16 @@ def create_server(database: Path, *, alerts: Path | None = None, predictions: Pa
     predictions = Path(predictions).resolve(strict=True) if predictions else None
     action_token = secrets.token_urlsafe(32)
     slow_cache, slow_lock = {}, Lock()
-    countries = Countries.find(database)
+    countries = Countries()
+
+    def load_countries():
+        # Large country CSVs must not delay opening the dashboard listener.
+        loaded = Countries.find(database)
+        countries.v4 = loaded.v4
+        countries.v6 = loaded.v6
+        countries.path = loaded.path
+
+    Thread(target=load_countries, name='dashboard-geoip', daemon=True).start()
     sessions = {}
     session_lock = Lock()
 
