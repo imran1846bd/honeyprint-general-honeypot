@@ -2,6 +2,7 @@
 
 import argparse
 from services import decoy_accounts
+from services.console_menu import ConsoleMenu, MENU
 import os
 from pathlib import Path
 import signal
@@ -179,9 +180,10 @@ def serve(host, port, username, password, database, instance_id, platform, ready
                     return
                 opened = True
                 emit('telnet.session', 'open', 'accepted', session_id, {'peer': peer[0]})
-                client.sendall((decoy_accounts.CONSOLE_GUIDE if control is not None else b'') + PROMPT)
+                client.sendall((MENU if control is not None else b'') + PROMPT)
                 upload_name = None
                 upload_lines = bytearray()
+                menu = ConsoleMenu()
                 while not stop.is_set():
                     command, truncated = read_line(client, MAX_COMMAND, True, line_state)
                     if command is None:
@@ -206,6 +208,11 @@ def serve(host, port, username, password, database, instance_id, platform, ready
                         else:
                             upload_lines.extend(command.encode() + b'\n')
                         continue
+                    if control is not None and not truncated:
+                        command, menu_reply = menu.select(command)
+                        if menu_reply is not None:
+                            client.sendall(menu_reply + PROMPT)
+                            continue
                     if command:
                         emit('telnet.command', 'execute', 'observed', session_id,
                              {**command_metadata(command), 'truncated': truncated})

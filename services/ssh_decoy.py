@@ -2,6 +2,7 @@
 
 import argparse
 from services import decoy_accounts
+from services.console_menu import ConsoleMenu, MENU
 import os
 from pathlib import Path
 import signal
@@ -218,10 +219,11 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
                             channel.sendall(reply)
                             channel.send_exit_status(code)
                             continue
-                        channel.sendall(b'Linux mainsailos 6.1.21-v8+ #1642 SMP PREEMPT aarch64\r\n\r\nLast login: Mon Dec  7 21:14:09 2026 from 192.168.1.20\r\n' + (decoy_accounts.CONSOLE_GUIDE if control is not None else b'') + PROMPT)
+                        channel.sendall(b'Linux mainsailos 6.1.21-v8+ #1642 SMP PREEMPT aarch64\r\n\r\nLast login: Mon Dec  7 21:14:09 2026 from 192.168.1.20\r\n' + (MENU if control is not None else b'') + PROMPT)
                         buffer = bytearray()
                         upload_name = None
                         upload_lines = bytearray()
+                        menu = ConsoleMenu()
                         while not stop.is_set() and transport.is_active():
                             try:
                                 data = channel.recv(1024)
@@ -254,6 +256,11 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
                                             upload_lines.extend(command.encode() + b'\n')
                                             channel.sendall(b'\r\n')
                                         continue
+                                    if control is not None:
+                                        command, menu_reply = menu.select(command)
+                                        if menu_reply is not None:
+                                            channel.sendall(b'\r\n' + menu_reply + PROMPT)
+                                            continue
                                     if command:
                                         emit('ssh.command', 'execute', 'observed', session.session_id,
                                              command_metadata(command))
