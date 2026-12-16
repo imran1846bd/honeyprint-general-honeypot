@@ -31,7 +31,7 @@ class ConsoleMenu:
             self.pending = {'3': 'show', '4': 'upload', '5': 'print'}[value]
             return None, b'Enter filename (NAME.gcode), or type menu.\r\n'
         commands = {
-            '0': 'exit', '1': 'status', '2': 'ls', '6': 'job',
+            '0': 'exit', '1': 'status', '2': 'files', '6': 'job',
             '7': 'pause', '8': 'resume', '9': 'cancel',
             '10': 'M105', '11': 'M114', '12': 'help',
         }

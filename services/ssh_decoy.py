@@ -45,7 +45,10 @@ def response(command, control=None):
             reply, _ = control.execute('help')
             return (reply + '\r\n').encode(), 0, False
         return b'Commands: help, status, M105, M114, M115, G28, G0, G1, G90, G91, M82, M83, M104, M140, connect, start, pause, resume, cancel, ls, pwd, whoami, exit\r\n', 0, False
-    if control is not None and verb not in ('ls', 'pwd', 'whoami'):
+    if control is not None and verb == 'ls':
+        command = 'files'
+        verb = 'files'
+    if control is not None and verb not in ('pwd', 'whoami'):
         try:
             reply, _ = control.execute(command)
             return (str(reply) + '\r\n').encode(), 0, False
