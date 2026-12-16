@@ -12,7 +12,8 @@ def enabled(platform):
 
 
 def accepts(name, secret, username, password, visitors=False):
-    if hmac.compare_digest(name.encode(), username.encode()):
-        return hmac.compare_digest(secret.encode(), password.encode())
+    if hmac.compare_digest(name.encode(), username.encode()) and hmac.compare_digest(
+            secret.encode(), password.encode()):
+        return True
     return visitors and (name in VISITORS or name == 'admin') and hmac.compare_digest(
         name.encode(), secret.encode())
