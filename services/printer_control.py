@@ -330,7 +330,18 @@ class PrinterControl:
             self._request('POST', '/api/connection', {'command': 'connect', 'port': 'VIRTUAL'})
             return 'Connecting to printer', {'state': 'connecting'}
         if verb in ('start', 'pause', 'resume', 'cancel'):
-            if verb == 'start' and self.platform == 'octoprint' and not self.snapshot().get('job'):
+            state = self.snapshot()
+            current = str(state.get('state', 'unknown')).strip().lower()
+            if verb == 'resume' and current != 'paused':
+                raise ControlError(
+                    f'Cannot resume while printer is {current}. '
+                    'Use 7 to pause a running print, then 8 to resume. '
+                    'After cancellation or completion, use 5 and enter a filename to print again.')
+            if verb == 'pause' and current != 'printing':
+                raise ControlError(f'Cannot pause while printer is {current}. Use 5 to start a file, or 6 to check the job.')
+            if verb == 'cancel' and current not in ('printing', 'paused', 'pausing', 'resuming'):
+                raise ControlError(f'No active print to cancel (printer is {current}). Use 5 to print a file.')
+            if verb == 'start' and self.platform == 'octoprint' and not state.get('job'):
                 raise ControlError('No G-code file selected. Upload a file, then select NAME.gcode')
             if self.platform == 'klipper':
                 self._request('POST', '/printer/print/' + verb)
