@@ -21,6 +21,7 @@ import yaml
 from core.profile_loader import load_profile, octoprint_profile
 from recipes.octoprint import OCTOPRINT_VERSION
 from deployment.source_camera import SourceCamera
+from services import decoy_accounts
 
 
 RETIRED_EXAMPLES = {
@@ -53,6 +54,17 @@ if password_set:
 elif args['rotate_default'] and u.check_password(args['username'], 'admin'):
     u.change_user_password(args['username'], args['password'])
     password_set = True
+from octoprint.access import READONLY_GROUP
+for name in args['visitors']:
+    visitor = u.find_user(userid=name)
+    if visitor is None and args['allow_visitors']:
+        group = g.find_group(READONLY_GROUP)
+        if group is None:
+            raise RuntimeError('Missing read-only group')
+        u.add_user(name, name, groups=[group], active=True)
+        u.change_user_setting(name, 'honeyprint_visitor', True)
+    elif visitor is not None and visitor.get_setting('honeyprint_visitor') is True:
+        u.change_user_activation(name, args['allow_visitors'])
 print(json.dumps({'api_key': user.as_dict().get('apikey') or u.generate_api_key(args['username']),
                   'password_set': password_set}))
 '''
@@ -231,6 +243,8 @@ class OctoPrintEnvironment:
             shutil.copyfile(source.parents[2] / 'telemetry/ui_capture.js', assets / 'history.js')
             result = subprocess.run([str(self.python), '-c', _BOOTSTRAP],
                                     input=json.dumps({'root': str(self.root), 'username': credentials['username'],
+                                                      'visitors': decoy_accounts.VISITORS if ec2_account else [],
+                                                      'allow_visitors': ec2_account and decoy_accounts.enabled('octoprint'),
                                                       'password': password, 'rotate_default': rotate_default}),
                                     text=True, capture_output=True, check=True, timeout=30)
             account = json.loads(result.stdout.strip().splitlines()[-1])
