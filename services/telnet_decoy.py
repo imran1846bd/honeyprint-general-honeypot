@@ -179,7 +179,7 @@ def serve(host, port, username, password, database, instance_id, platform, ready
                     return
                 opened = True
                 emit('telnet.session', 'open', 'accepted', session_id, {'peer': peer[0]})
-                client.sendall(PROMPT)
+                client.sendall((decoy_accounts.CONSOLE_GUIDE if control is not None else b'') + PROMPT)
                 upload_name = None
                 upload_lines = bytearray()
                 while not stop.is_set():

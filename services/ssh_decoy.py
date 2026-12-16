@@ -218,7 +218,7 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
                             channel.sendall(reply)
                             channel.send_exit_status(code)
                             continue
-                        channel.sendall(b'Linux mainsailos 6.1.21-v8+ #1642 SMP PREEMPT aarch64\r\n\r\nLast login: Mon Dec  7 21:14:09 2026 from 192.168.1.20\r\n' + PROMPT)
+                        channel.sendall(b'Linux mainsailos 6.1.21-v8+ #1642 SMP PREEMPT aarch64\r\n\r\nLast login: Mon Dec  7 21:14:09 2026 from 192.168.1.20\r\n' + (decoy_accounts.CONSOLE_GUIDE if control is not None else b'') + PROMPT)
                         buffer = bytearray()
                         upload_name = None
                         upload_lines = bytearray()
