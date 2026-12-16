@@ -7,10 +7,10 @@ import time
 from core.stock_gcode import printable
 
 FIRST_START = (5, 15)
-REST = (12, 25)
-VISITOR_QUIET = 120
+REST = (60, 60)
+VISITOR_QUIET = 60
 # A stock print someone paused and then left is resumed, as the lab operator would.
-STALE_PAUSE = 600
+STALE_PAUSE = 120
 POLL = 5
 ACTIVE = ('printing', 'paused')
 LOG = logging.getLogger(__name__)
@@ -81,7 +81,7 @@ class JobScheduler:
                     continue
                 if self.current is not None and ready:
                     self.current = None
-                    wake = now + self.rng.uniform(*REST) if self.rest_after_job else now
+                    wake = now + self.rng.uniform(*REST)
                 with self.lock:
                     if not ready or now < max(wake, self.held_until):
                         continue
