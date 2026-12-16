@@ -2,7 +2,7 @@
 import hmac
 from pathlib import Path
 
-VISITORS = ('guest', 'demo', 'printer', 'operator', 'user', 'test')
+VISITORS = ('guest', 'demo', 'printer', 'operator', 'user', 'test', 'root', 'superuser')
 
 
 def enabled(platform):
