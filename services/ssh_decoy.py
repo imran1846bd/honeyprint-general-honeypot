@@ -238,6 +238,11 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
                                 if byte in (10, 13):
                                     command = buffer.decode('utf-8', 'replace')
                                     buffer.clear()
+                                    if upload_name is not None and command.strip().lower() in ('back', 'menu'):
+                                        upload_name = None
+                                        upload_lines.clear()
+                                        channel.sendall(b'\r\nUpload discarded.\r\n' + MENU + PROMPT)
+                                        continue
                                     if upload_name is not None:
                                         if command == '.':
                                             try:
@@ -250,7 +255,7 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
                                                  {'filename': upload_name, 'bytes': len(upload_lines)})
                                             upload_name = None
                                             upload_lines.clear()
-                                            channel.sendall(b'\r\n' + reply + PROMPT)
+                                            channel.sendall(b'\r\n' + reply + MENU + PROMPT)
                                         elif len(upload_lines) + len(command.encode()) + 1 > MAX_UPLOAD:
                                             upload_name = None
                                             upload_lines.clear()
@@ -279,7 +284,7 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
                                     channel.sendall(b'\r\n' + reply)
                                     if should_exit:
                                         return
-                                    channel.sendall(PROMPT)
+                                    channel.sendall((MENU if control is not None else b'') + PROMPT)
                                 elif byte in (8, 127):
                                     if buffer:
                                         buffer.pop()

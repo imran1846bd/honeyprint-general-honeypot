@@ -191,6 +191,11 @@ def serve(host, port, username, password, database, instance_id, platform, ready
                     command, truncated = read_line(client, MAX_COMMAND, True, line_state)
                     if command is None:
                         break
+                    if upload_name is not None and command.strip().lower() in ('back', 'menu'):
+                        upload_name = None
+                        upload_lines.clear()
+                        client.sendall(b'Upload discarded.\r\n' + MENU + PROMPT)
+                        continue
                     if upload_name is not None:
                         if command == '.':
                             try:
@@ -203,7 +208,7 @@ def serve(host, port, username, password, database, instance_id, platform, ready
                                  {'filename': upload_name, 'bytes': len(upload_lines)})
                             upload_name = None
                             upload_lines.clear()
-                            client.sendall(reply + PROMPT)
+                            client.sendall(reply + MENU + PROMPT)
                         elif truncated or len(upload_lines) + len(command.encode()) + 1 > MAX_UPLOAD:
                             upload_name = None
                             upload_lines.clear()
@@ -233,7 +238,7 @@ def serve(host, port, username, password, database, instance_id, platform, ready
                     client.sendall(reply)
                     if should_exit:
                         break
-                    client.sendall(PROMPT)
+                    client.sendall((MENU if control is not None else b'') + PROMPT)
             except (OSError, UnicodeError):
                 pass
             finally:

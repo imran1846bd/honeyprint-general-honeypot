@@ -6,7 +6,7 @@ MENU = (
     '  7  Pause        8  Resume          9  Cancel print\r\n'
     '  10 Temperature  11 Position        12 All commands\r\n'
     '  0  Exit\r\n'
-    'Choose a number. Type menu to return here or use a command.\r\n'
+    'Choose a number. back/menu returns here; cancel stops the print.\r\n'
 ).encode('ascii')
 
 
@@ -16,20 +16,23 @@ class ConsoleMenu:
 
     def select(self, value):
         value = value.strip()
-        if value.lower() == 'menu':
+        if value.lower() in ('menu', 'back'):
             self.pending = None
             return None, MENU
+        if value.lower() in ('cancel', 'stop', '9', 'exit', '0'):
+            self.pending = None
+            return ('exit' if value.lower() in ('exit', '0') else 'cancel'), None
         if self.pending:
             action = self.pending
             self.pending = None
             from services.printer_control import FILENAME
             if not FILENAME.fullmatch(value):
                 self.pending = action
-                return None, b'Enter a valid NAME.gcode, or type menu.\r\n'
+                return None, b'Enter a valid NAME.gcode, or type back.\r\n'
             return action + ' ' + value, None
         if value in ('3', '4', '5'):
             self.pending = {'3': 'show', '4': 'upload', '5': 'print'}[value]
-            return None, b'Enter filename (NAME.gcode), or type menu.\r\n'
+            return None, b'Enter filename (NAME.gcode), or type back.\r\n'
         commands = {
             '0': 'exit', '1': 'status', '2': 'files', '6': 'job',
             '7': 'pause', '8': 'resume', '9': 'cancel',
