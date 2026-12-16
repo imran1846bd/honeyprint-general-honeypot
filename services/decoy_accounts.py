@@ -1,0 +1,18 @@
+"""Synthetic accounts only for explicitly enabled managed simulators."""
+import hmac
+from pathlib import Path
+
+VISITORS = ('guest', 'demo', 'printer', 'operator', 'user', 'test')
+
+
+def enabled(platform):
+    return platform in ('klipper', 'octoprint') and Path(
+        f'/etc/honeyprint-{platform}/visitor-logins'
+    ).is_file()
+
+
+def accepts(name, secret, username, password, visitors=False):
+    if hmac.compare_digest(name.encode(), username.encode()):
+        return hmac.compare_digest(secret.encode(), password.encode())
+    return visitors and (name in VISITORS or name == 'admin') and hmac.compare_digest(
+        name.encode(), secret.encode())

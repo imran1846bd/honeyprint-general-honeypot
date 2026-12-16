@@ -1,7 +1,7 @@
 """Bounded Telnet printer-console decoy; never executes host commands."""
 
 import argparse
-import hmac
+from services import decoy_accounts
 import os
 from pathlib import Path
 import signal
@@ -166,9 +166,9 @@ def serve(host, port, username, password, database, instance_id, platform, ready
                     secret, over_password = read_line(client, 128, False, line_state)
                     if secret is None:
                         return
-                    accepted = not (over_user or over_password) and (
-                        hmac.compare_digest(candidate, username)
-                        and hmac.compare_digest(secret, password))
+                    accepted = not (over_user or over_password) and decoy_accounts.accepts(
+                        candidate, secret, username, password,
+                        control is not None and decoy_accounts.enabled(platform))
                     attempted = True
                     emit('telnet.auth', 'password', 'accepted' if accepted else 'rejected',
                          session_id, {'username': candidate[:64], 'peer': peer[0]})
