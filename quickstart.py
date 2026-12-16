@@ -89,6 +89,7 @@ def main(argv=None):
         if generated:generated.cleanup()
         parser.error(str(error))
     if args.duration is not None and (not math.isfinite(args.duration) or not 0 < args.duration <= 86400): parser.error('Invalid duration')
+    terminal_parent = os.getppid() if sys.stdin.isatty() else None
     children=[];stopping=threading.Event()
     shutdown_signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     previous={sig:signal.getsignal(sig) for sig in shutdown_signals}
@@ -313,6 +314,9 @@ def main(argv=None):
         if args.model_zip:print('Advisory ML classification enabled; low-confidence and candidate results require review.',flush=True)
         started=time.monotonic()
         while not stopping.wait(0.2):
+            if terminal_parent is not None and os.getppid() != terminal_parent:
+                stopping.set()
+                break
             if children[0].poll() == 0:break  # Explicit framework stop also closes companion services.
             if any(p.poll() is not None for p in children):raise RuntimeError('A local service stopped unexpectedly')
             if args.duration is not None and time.monotonic()-started>=args.duration:break
