@@ -144,6 +144,7 @@ def main(argv=None):
             if any(ssh_port in instance['services'].values() for instance in config['instances']):
                 raise ValueError('SSH port conflicts with a platform port')
             with socket.socket() as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:probe.bind((ssh_host,ssh_port))
                 except OSError:
                     raise RuntimeError(f'SSH port {ssh_port} is already in use. Change HONEYPRINT_SSH_PORT in .env') from None
@@ -157,6 +158,7 @@ def main(argv=None):
             if ssh_enabled and telnet_port == ssh_port:
                 raise ValueError('Telnet port conflicts with the SSH port')
             with socket.socket() as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:probe.bind((telnet_host,telnet_port))
                 except OSError:
                     raise RuntimeError(f'Telnet port {telnet_port} is already in use. Change HONEYPRINT_TELNET_PORT in .env') from None
@@ -169,6 +171,7 @@ def main(argv=None):
                     or (telnet_enabled and mqtt_port == telnet_port)):
                 raise ValueError('MQTT port conflicts with another service port')
             with socket.socket() as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:probe.bind((mqtt_host,mqtt_port))
                 except OSError:
                     raise RuntimeError(f'MQTT port {mqtt_port} is already in use. Change HONEYPRINT_MQTT_PORT in .env') from None
