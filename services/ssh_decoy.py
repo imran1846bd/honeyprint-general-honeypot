@@ -1,7 +1,7 @@
 """Bounded SSH printer-console decoy. Never invokes a host shell or subprocess."""
 
 import argparse
-import hmac
+from services import decoy_accounts
 import os
 from pathlib import Path
 import signal
@@ -64,7 +64,8 @@ def response(command, control=None):
 
 
 class DecoySession(paramiko.ServerInterface):
-    def __init__(self, username, password, emit, peer):
+    def __init__(self, username, password, emit, peer, visitors=False):
+        self.visitors = visitors
         self.username = username
         self.password = password
         self.emit = emit
@@ -77,7 +78,7 @@ class DecoySession(paramiko.ServerInterface):
 
     def check_auth_password(self, username, password):
         self.attempted = True
-        accepted = hmac.compare_digest(username, self.username) and hmac.compare_digest(password, self.password)
+        accepted = decoy_accounts.accepts(username, password, self.username, self.password, self.visitors)
         self.emit('ssh.auth', 'password', 'accepted' if accepted else 'rejected',
                   self.session_id, {'username': username[:64], 'peer': self.peer})
         return paramiko.AUTH_SUCCESSFUL if accepted else paramiko.AUTH_FAILED
@@ -168,7 +169,7 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
                 with active_lock:
                     active.add(transport)
                 transport.add_server_key(key)
-                session = DecoySession(username, password, emit, peer[0])
+                session = DecoySession(username, password, emit, peer[0], control is not None and decoy_accounts.enabled(platform))
                 transport.start_server(server=session)
                 while not stop.is_set() and transport.is_active():
                     session.request.clear()
