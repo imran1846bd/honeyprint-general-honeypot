@@ -58,13 +58,16 @@ if [[ ${1:-} == gate ]]; then
     exit 0
 fi
 
-for attempt in {1..90}; do
-    if curl --noproxy '*' --max-time 2 -fsS http://127.0.0.1:8080/server/info 2>/dev/null |
-        python3 -c 'import json, sys; raise SystemExit(json.load(sys.stdin)["result"]["klippy_state"] != "ready")' 2>/dev/null; then
+# Klipper and its simulated MCU can need a few minutes on a small instance after a restart.
+last_state=unknown
+for attempt in {1..240}; do
+    info=$(curl --noproxy '*' --max-time 2 -fsS http://127.0.0.1:8080/server/info 2>/dev/null || true)
+    last_state=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["result"]["klippy_state"])' <<< "$info" 2>/dev/null || echo unreachable)
+    if [[ $last_state == ready ]]; then
         break
     fi
-    if [[ $attempt == 90 ]]; then
-        echo 'Moonraker did not report Klipper ready.' >&2
+    if [[ $attempt == 240 ]]; then
+        echo "Moonraker did not report Klipper ready (last state: $last_state)." >&2
         exit 1
     fi
     sleep 1
