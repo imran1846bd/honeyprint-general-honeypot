@@ -16,6 +16,7 @@ from telemetry.sqlite_storage import SQLiteStorage
 from services.printer_control import PrinterControl, ControlError, FILENAME, MAX_UPLOAD
 from core.gcode_files import safe_label
 from services.command_features import command_features
+from services.console_system import system_reply
 
 
 IAC = 255
@@ -32,6 +33,9 @@ def command_metadata(command):
 
 def response(command, control=None):
     """Return a bounded printer-console reply without host commands."""
+    synthetic = system_reply(command)
+    if synthetic is not None:
+        return synthetic, False
     verb = command.strip().split(' ', 1)[0].lower()
     if verb in ('exit', 'logout'):
         return b'logout\r\n', True
@@ -46,7 +50,7 @@ def response(command, control=None):
     if control is not None and verb not in ('pwd', 'whoami'):
         try:
             reply, _ = control.execute(command)
-            return (str(reply) + '\r\n').encode(), False
+            return (str(reply).replace('\n', '\r\n') + '\r\n').encode(), False
         except ControlError as error:
             return (str(error) + '\r\n').encode(), False
     if verb in ('status', 'm105'):

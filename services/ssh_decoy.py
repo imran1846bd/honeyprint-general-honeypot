@@ -3,6 +3,7 @@
 import argparse
 from services import decoy_accounts
 from services.console_menu import ConsoleMenu, MENU
+from services.console_system import system_reply
 import os
 from pathlib import Path
 import signal
@@ -37,6 +38,9 @@ def command_metadata(command):
 
 def response(command, control=None):
     """Return a bounded printer-console reply without invoking a host shell."""
+    synthetic = system_reply(command)
+    if synthetic is not None:
+        return synthetic, 0, False
     verb = command.strip().split(' ', 1)[0].lower()
     if verb in ('exit', 'logout'):
         return b'logout\r\n', 0, True
@@ -51,7 +55,7 @@ def response(command, control=None):
     if control is not None and verb not in ('pwd', 'whoami'):
         try:
             reply, _ = control.execute(command)
-            return (str(reply) + '\r\n').encode(), 0, False
+            return (str(reply).replace('\n', '\r\n') + '\r\n').encode(), 0, False
         except ControlError as error:
             return (str(error) + '\r\n').encode(), 1, False
     if verb in ('status', 'm105'):
@@ -227,6 +231,8 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
                         upload_name = None
                         upload_lines = bytearray()
                         menu = ConsoleMenu()
+                        # A client's Enter sends CR LF: one command, not a command plus an empty line.
+                        skip_lf = False
                         while not stop.is_set() and transport.is_active():
                             try:
                                 data = channel.recv(1024)
@@ -235,6 +241,10 @@ def serve(host, port, username, password, database, instance_id, platform, key_p
                             if not data:
                                 break
                             for byte in data:
+                                if skip_lf and byte == 10:
+                                    skip_lf = False
+                                    continue
+                                skip_lf = byte == 13
                                 if byte in (10, 13):
                                     command = buffer.decode('utf-8', 'replace')
                                     buffer.clear()
