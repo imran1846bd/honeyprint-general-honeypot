@@ -115,6 +115,40 @@ class LogCleaner(logging.Filter):
         return True
 
 
+# HONEYPRINT-EXPERIMENT (2026-12-19): sandboxed FAKE path-traversal decoy.
+# Fabricated content only; never reads the real filesystem. Revert: delete this
+# block and its caller (the "_decoy_traversal(" lines).
+_DECOY_FAKE_FILES = {
+    'passwd': ('etc/passwd',
+        'root:x:0:0:root:/root:/bin/bash\n'
+        'daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n'
+        'www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n'
+        'pi:x:1000:1000:,,,:/home/pi:/bin/bash\n'
+        'klipper:x:1001:1001::/home/klipper:/bin/bash\n'),
+    'shadow': ('etc/shadow',
+        'root:$6$FAKEsalt$FAKEhashFAKEhashFAKEhashFAKEhash0:19000:0:99999:7:::\n'
+        'pi:$6$FAKEsalt$FAKEhashFAKEhashFAKEhashFAKEhash1:19000:0:99999:7:::\n'),
+    'group': ('etc/group', 'root:x:0:\nsudo:x:27:pi\npi:x:1000:\nklipper:x:1001:\n'),
+    'hostname': ('etc/hostname', 'mainsailos\n'),
+    'os-release': ('etc/os-release',
+        'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nID=debian\nVERSION_ID="12"\n'),
+    'hosts': ('etc/hosts', '127.0.0.1\tlocalhost\n127.0.1.1\tmainsailos\n'),
+}
+_DECOY_TRAVERSAL = re.compile(r'(\.\.(/|\\|%2f|%5c))|%2e%2e', re.I)
+
+
+def _decoy_traversal(raw_path):
+    """FAKE-file content for a simulated path-traversal, or None. Reads no real file."""
+    if not raw_path or len(raw_path) > 8192:
+        return None
+    from urllib.parse import unquote
+    decoded = unquote(raw_path)
+    if not _DECOY_TRAVERSAL.search(raw_path) and '/etc/' not in decoded:
+        return None
+    base = decoded.split('?', 1)[0].rstrip('/').rsplit('/', 1)[-1].lower()
+    return _DECOY_FAKE_FILES.get(base)
+
+
 class JobHistory(octoprint.plugin.StartupPlugin,
                      octoprint.plugin.ShutdownPlugin,
                      octoprint.plugin.SettingsPlugin,
@@ -240,6 +274,8 @@ class JobHistory(octoprint.plugin.StartupPlugin,
             from octoprint.server import app
             app.before_request_funcs.setdefault(None, []).append(self.mark_stock_print)
             app.before_request_funcs.setdefault(None, []).append(self.accept_port)
+            # HONEYPRINT-EXPERIMENT (2026-12-19): traversal decoy runs first (pre-auth).
+            app.before_request_funcs.setdefault(None, []).insert(0, self.fake_traversal)
             app.after_request_funcs.setdefault(None, []).append(self.after_page_request)
             app.after_request_funcs.setdefault(None, []).append(self.present_port)
         except Exception:
@@ -424,6 +460,19 @@ class JobHistory(octoprint.plugin.StartupPlugin,
                 with self._lock:
                     self._stock_print = g.stock_print
                     self._stock_resume = False
+
+    def fake_traversal(self):
+        # HONEYPRINT-EXPERIMENT (2026-12-19): simulated path-traversal decoy (FAKE files only).
+        from flask import request, Response
+        raw = request.environ.get('RAW_URI') or request.environ.get('REQUEST_URI') or request.full_path
+        _hit = _decoy_traversal(raw)
+        if _hit:
+            _label, _content = _hit
+            self._emit('web', 'http.request', request.method[:16], 'observed',
+                       {'route': 'traversal_decoy', 'decoy_file': _label,
+                        'raw_path': str(raw)[:256], 'status': 200})
+            return Response(_content, mimetype='text/plain')
+        return None
 
     def after_request(self, response):
         from flask import request

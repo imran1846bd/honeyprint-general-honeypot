@@ -65,6 +65,23 @@ for name in args['visitors']:
         u.change_user_setting(name, 'honeyprint_visitor', True)
     elif visitor is not None and visitor.get_setting('honeyprint_visitor') is True:
         u.change_user_activation(name, args['allow_visitors'])
+# Extra decoy logins (configs/decoy_users.txt): read-only web users, like the visitors.
+# Missing ones are added and changed passwords fixed, then users.yaml is written once.
+from octoprint.access.users import User, UserManager
+readonly = g.find_group(READONLY_GROUP)
+if readonly is None:
+    raise RuntimeError('Missing read-only group')
+for extra_name, extra_password in args.get('extra_users', {}).items():
+    if extra_name == args['username'] or not extra_name or extra_name != extra_name.strip():
+        continue
+    existing = u.find_user(userid=extra_name)
+    if existing is not None and existing.check_password(extra_password):
+        continue
+    u._users[extra_name] = User(extra_name, UserManager.create_password_hash(extra_password, settings=s),
+                                True, [], [readonly],
+                                apikey=existing._apikey if existing is not None else None)
+    u._dirty = True
+u._save()
 print(json.dumps({'api_key': user.as_dict().get('apikey') or u.generate_api_key(args['username']),
                   'password_set': password_set}))
 '''
@@ -245,8 +262,9 @@ class OctoPrintEnvironment:
                                     input=json.dumps({'root': str(self.root), 'username': credentials['username'],
                                                       'visitors': decoy_accounts.VISITORS if ec2_account else [],
                                                       'allow_visitors': ec2_account and decoy_accounts.enabled('octoprint'),
-                                                      'password': password, 'rotate_default': rotate_default}),
-                                    text=True, capture_output=True, check=True, timeout=30)
+                                                      'password': password, 'rotate_default': rotate_default,
+                                                      'extra_users': decoy_accounts.extra_accounts()}),
+                                    text=True, capture_output=True, check=True, timeout=600)
             account = json.loads(result.stdout.strip().splitlines()[-1])
             credentials['api_key'] = account['api_key']
             if account['password_set'] or not ec2_account:
