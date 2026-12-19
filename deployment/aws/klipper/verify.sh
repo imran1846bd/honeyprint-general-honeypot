@@ -88,6 +88,15 @@ grep -qi mainsail <<< "$mainsail"
 "${https[@]}" https://127.0.0.1/server/info |
     python3 -c 'import json,sys; assert json.load(sys.stdin)["result"]["klippy_state"] == "ready"'
 systemctl is-active --quiet klipper-https.service
+# Wait for the monitor socket after systemd starts the Python process.
+dashboard_deadline=$((SECONDS + 120))
+until curl --noproxy '*' --max-time 3 -fsS -o /dev/null http://127.0.0.1:8090/health 2>/dev/null; do
+    if (( SECONDS >= dashboard_deadline )); then
+        echo 'Dashboard readiness timed out. Inspect journalctl -u klipper-monitor.service.' >&2
+        exit 1
+    fi
+    sleep 1
+done
 [[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/api/events) == 200 ]]
 [[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/) == 200 ]]
 dashboard_bind=$(.venv/bin/python -c 'from deployment.aws.klipper.common import dashboard_public_ip; print("0.0.0.0:8090" if dashboard_public_ip() else "127.0.0.1:8090")')
