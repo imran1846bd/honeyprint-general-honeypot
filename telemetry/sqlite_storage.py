@@ -25,8 +25,6 @@ class SQLiteStorage:
         self._closed = False
         self._connection = sqlite3.connect(str(path), timeout=timeout, check_same_thread=False)
         try:
-            # WAL lets readers (dashboard, analysis, ML) work while events are written.
-            self._connection.execute('PRAGMA journal_mode=WAL')
             self._connection.execute('PRAGMA synchronous=FULL')
             self._connection.execute('''CREATE TABLE IF NOT EXISTS events (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,

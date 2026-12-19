@@ -169,7 +169,8 @@ from deployment.aws.octoprint.common import DECOY_LISTEN_PORTS, DECOY_PORTS, con
 
 enabled = config()['decoys']
 pending = {name: port for name, port in DECOY_LISTEN_PORTS.items() if enabled[name]}
-deadline = monotonic() + 35
+# Decoys start only after OctoPrint, the dashboard and analysis are up.
+deadline = monotonic() + 150
 while pending:
     for name, port in list(pending.items()):
         try:
