@@ -110,12 +110,13 @@ enabled = config()['decoys']
 for service, port in DECOY_PORTS.items():
     if not enabled[service]:
         continue
-    for attempt in range(40):
+    # Decoys start after the printer stack, dashboard and analysis; allow ~150 s.
+    for attempt in range(600):
         try:
             with socket.create_connection(('127.0.0.1', port), timeout=1):
                 break
         except OSError:
-            if attempt == 39:
+            if attempt == 599:
                 raise SystemExit(f'{service} decoy did not listen on TCP {port}')
             time.sleep(0.25)
     print(f'{service} decoy ready on TCP {port}')

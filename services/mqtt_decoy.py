@@ -1,6 +1,7 @@
 """Small MQTT 3.1.1 printer decoy; no real device commands or retained writes."""
 import argparse
 import hmac
+from services import decoy_accounts
 import json
 import re
 import os
@@ -164,8 +165,9 @@ def serve(host, port, username, password, database, instance_id, platform, ready
                 candidate, offset = take_field(body, offset)
                 secret, offset = take_field(body, offset)
                 accepted = (offset == len(body) and len(client_id) <= 128
-                            and hmac.compare_digest(candidate, username.encode())
-                            and hmac.compare_digest(secret, password.encode()))
+                            and ((hmac.compare_digest(candidate, username.encode())
+                                  and hmac.compare_digest(secret, password.encode()))
+                                 or decoy_accounts.accepts_extra(candidate, secret)))
                 attempted = True
                 emit('mqtt.auth', 'connect', 'accepted' if accepted else 'rejected', session,
                      {'peer': peer[0], 'client_id_length': len(client_id)})

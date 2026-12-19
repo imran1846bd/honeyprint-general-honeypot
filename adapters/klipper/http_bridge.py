@@ -133,6 +133,40 @@ class BridgeServer(QuietHandlingMixin, ThreadingHTTPServer):
             raise AdapterError('Klipper bridge workers did not stop')
 
 
+# HONEYPRINT-EXPERIMENT (2026-12-19): sandboxed FAKE path-traversal decoy.
+# Fabricated content only; never reads the real filesystem. Revert: delete this
+# block and its caller (the "_decoy_traversal(" lines).
+_DECOY_FAKE_FILES = {
+    'passwd': ('etc/passwd',
+        'root:x:0:0:root:/root:/bin/bash\n'
+        'daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n'
+        'www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n'
+        'pi:x:1000:1000:,,,:/home/pi:/bin/bash\n'
+        'klipper:x:1001:1001::/home/klipper:/bin/bash\n'),
+    'shadow': ('etc/shadow',
+        'root:$6$FAKEsalt$FAKEhashFAKEhashFAKEhashFAKEhash0:19000:0:99999:7:::\n'
+        'pi:$6$FAKEsalt$FAKEhashFAKEhashFAKEhashFAKEhash1:19000:0:99999:7:::\n'),
+    'group': ('etc/group', 'root:x:0:\nsudo:x:27:pi\npi:x:1000:\nklipper:x:1001:\n'),
+    'hostname': ('etc/hostname', 'mainsailos\n'),
+    'os-release': ('etc/os-release',
+        'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nID=debian\nVERSION_ID="12"\n'),
+    'hosts': ('etc/hosts', '127.0.0.1\tlocalhost\n127.0.1.1\tmainsailos\n'),
+}
+_DECOY_TRAVERSAL = re.compile(r'(\.\.(/|\\|%2f|%5c))|%2e%2e', re.I)
+
+
+def _decoy_traversal(raw_path):
+    """FAKE-file content for a simulated path-traversal, or None. Reads no real file."""
+    if not raw_path or len(raw_path) > 8192:
+        return None
+    from urllib.parse import unquote
+    decoded = unquote(raw_path)
+    if not _DECOY_TRAVERSAL.search(raw_path) and '/etc/' not in decoded:
+        return None
+    base = decoded.split('?', 1)[0].rstrip('/').rsplit('/', 1)[-1].lower()
+    return _DECOY_FAKE_FILES.get(base)
+
+
 def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_settings=None,printer_profile=None,control_token=None, host='127.0.0.1', disguise=None, visitor_active=None, stock_print=None):
     if host not in ('127.0.0.1', '0.0.0.0'):
         raise ValueError('Invalid Klipper listener host')
@@ -195,6 +229,15 @@ def create_bridge(environment,port,emit,*,artifacts=None,frontend=None,common_se
             self.end_headers();self.wfile.write(body)
         def do_GET(self):
             self.connection_seen=True
+            # HONEYPRINT-EXPERIMENT (2026-12-19): simulated path-traversal decoy (FAKE files only).
+            _hit=_decoy_traversal(self.path)
+            if _hit:
+                _label,_content=_hit
+                self.record({'source':'klipper','event_type':'http.request','action':'GET',
+                             'outcome':'observed','simulation':True,
+                             'metadata':{'route':'traversal_decoy','decoy_file':_label,
+                                         'raw_path':self.path[:256],'status':200}})
+                self.respond(200,_content.encode(),'text/plain; charset=utf-8');return
             if self.path=='/websocket' and self.headers.get('Upgrade','').lower()=='websocket':
                 serve(self,environment,self.record,self.server.stopping,disguise,stock_print if frontend is not None else None);return
             self.forward(False)
