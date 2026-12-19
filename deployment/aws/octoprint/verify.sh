@@ -109,6 +109,15 @@ pin=$(openssl x509 -in /etc/honeyprint-octoprint/tls/server.crt -pubkey -noout |
 curl --noproxy '*' --max-time 5 --insecure --pinnedpubkey "sha256//$pin" -fsS -o /dev/null \
     https://127.0.0.1/
 systemctl is-active --quiet octoprint-https.service
+# Type=exec reports started before the dashboard finishes imports and opens its socket.
+dashboard_deadline=$((SECONDS + 120))
+until curl --noproxy '*' --max-time 3 -fsS -o /dev/null http://127.0.0.1:8090/health 2>/dev/null; do
+    if (( SECONDS >= dashboard_deadline )); then
+        echo 'Dashboard readiness timed out. Inspect journalctl -u octoprint-monitor.service.' >&2
+        exit 1
+    fi
+    sleep 1
+done
 [[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/api/events) == 200 ]]
 [[ $(curl --noproxy '*' --max-time 5 -sS -w '%{http_code}' -o /dev/null http://127.0.0.1:8090/) == 200 ]]
 dashboard_bind=$(.venv/bin/python -c 'from deployment.aws.octoprint.common import dashboard_public_ip; print("0.0.0.0:8090" if dashboard_public_ip() else "127.0.0.1:8090")')
