@@ -154,15 +154,32 @@ def open_store(path):
 
 
 def warm_start(evidence, state, recent=100):
-    """Restore feature counters, then score only the newest stored events on launch."""
-    with sqlite3.connect(evidence.path.resolve().as_uri() + '?mode=ro', uri=True) as source:
+    """Restore feature counters, then score only the newest stored events on launch.
+
+    Rows are read in short chunks and the connection is released before the slow
+    feature work, so the framework can keep writing evidence meanwhile (a single
+    long read held SQLite's lock for many seconds and stopped the framework).
+    """
+    uri = evidence.path.resolve().as_uri() + '?mode=ro'
+    source = sqlite3.connect(uri, uri=True, timeout=30)
+    try:
         highwater = source.execute('SELECT COALESCE(MAX(sequence),0) FROM events').fetchone()[0]
-        cursor = max(0, highwater - recent)
-        for (payload,) in source.execute('''SELECT payload FROM events WHERE sequence <= ?
-                AND json_extract(payload, '$.event_type') IN
-                ('file.artifact','ssh.upload','telnet.upload','mqtt.upload',
-                 'http.request','ssh.auth','telnet.auth','mqtt.auth')
-                ORDER BY sequence''', (cursor,)):
+    finally:
+        source.close()
+    cursor = max(0, highwater - recent)
+    after = 0
+    while after < cursor:
+        source = sqlite3.connect(uri, uri=True, timeout=30)
+        try:
+            rows = source.execute('''SELECT payload FROM events WHERE sequence > ? AND sequence <= ?
+                    AND json_extract(payload, '$.event_type') IN
+                    ('file.artifact','ssh.upload','telnet.upload','mqtt.upload',
+                     'http.request','ssh.auth','telnet.auth','mqtt.auth')
+                    ORDER BY sequence''', (after, min(cursor, after + 5000))).fetchall()
+        finally:
+            source.close()
+        after = min(cursor, after + 5000)
+        for (payload,) in rows:
             state.transform(json.loads(payload))
     return cursor
 

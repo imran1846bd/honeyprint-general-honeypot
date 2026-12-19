@@ -83,7 +83,7 @@ def ready():
     return (version.get('server') and connection['port'] in ('VIRTUAL', '/dev/ttyUSB0')
             and connected and not flags.get('error') and not flags.get('closedOrError'))
 
-deadline = monotonic() + 90
+deadline = monotonic() + 240
 while monotonic() < deadline:
     try:
         if ready():

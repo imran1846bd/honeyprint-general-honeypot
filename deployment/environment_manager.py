@@ -67,21 +67,28 @@ for name in args['visitors']:
         u.change_user_activation(name, args['allow_visitors'])
 # Extra decoy logins (configs/decoy_users.txt): read-only web users, like the visitors.
 # Missing ones are added and changed passwords fixed, then users.yaml is written once.
-from octoprint.access.users import User, UserManager
-readonly = g.find_group(READONLY_GROUP)
-if readonly is None:
-    raise RuntimeError('Missing read-only group')
-for extra_name, extra_password in args.get('extra_users', {}).items():
-    if extra_name == args['username'] or not extra_name or extra_name != extra_name.strip():
-        continue
-    existing = u.find_user(userid=extra_name)
-    if existing is not None and existing.check_password(extra_password):
-        continue
-    u._users[extra_name] = User(extra_name, UserManager.create_password_hash(extra_password, settings=s),
-                                True, [], [readonly],
-                                apikey=existing._apikey if existing is not None else None)
-    u._dirty = True
-u._save()
+# Decoy passwords protect nothing, so a light PBKDF2 hash (which OctoPrint verifies)
+# keeps hundreds of accounts to a second or two even on a small EC2 instance.
+# Any problem here is reported and skipped: the decoy users must never block startup.
+try:
+    from octoprint.access.users import User
+    from passlib.hash import pbkdf2_sha256
+    fast_hash = pbkdf2_sha256.using(rounds=1000)
+    readonly = g.find_group(READONLY_GROUP)
+    if readonly is None:
+        raise RuntimeError('Missing read-only group')
+    for extra_name, extra_password in args.get('extra_users', {}).items():
+        if extra_name == args['username'] or not extra_name or extra_name != extra_name.strip():
+            continue
+        existing = u.find_user(userid=extra_name)
+        if existing is not None and existing.check_password(extra_password):
+            continue
+        u._users[extra_name] = User(extra_name, fast_hash.hash(extra_password), True, [], [readonly],
+                                    apikey=existing._apikey if existing is not None else None)
+        u._dirty = True
+    u._save()
+except Exception as exc:
+    print(f'Decoy users skipped: {exc!r}', file=sys.stderr)
 print(json.dumps({'api_key': user.as_dict().get('apikey') or u.generate_api_key(args['username']),
                   'password_set': password_set}))
 '''
